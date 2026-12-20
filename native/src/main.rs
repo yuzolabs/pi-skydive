@@ -1,8 +1,14 @@
 mod audio;
+mod ipc;
+
 const PACKAGE_NAME: &str = "pi-skydive-native";
 
 fn main() {
     let _ = PACKAGE_NAME;
+    if let Err(error) = ipc::run_stdio() {
+        eprintln!("pi-skydive-native ipc error: {error}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]

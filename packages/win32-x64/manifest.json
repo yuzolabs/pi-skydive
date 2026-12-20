@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "package": {
+    "name": "pi-skydive-win32-x64",
+    "version": "0.1.0"
+  },
+  "assets": [
+    {
+      "id": "probe",
+      "path": "assets/probe.bin",
+      "sha256": "a34a098d2f09c6096de50ce7cbad74e7f91136a65799159d215bdebde041511c",
+      "size": 164,
+      "provenance": {
+        "source": "https://github.com/yuzolabs/pi-skydive",
+        "revision": "verification-substitute"
+      },
+      "notice": {
+        "component": "pi-skydive verification substitute",
+        "license": "MIT",
+        "source": "https://github.com/yuzolabs/pi-skydive",
+        "attribution": "yuzolabs/pi-skydive"
+      }
+    }
+  ],
+  "notices": [
+    {
+      "component": "pi-skydive verification substitute",
+      "license": "MIT",
+      "source": "https://github.com/yuzolabs/pi-skydive",
+      "attribution": "yuzolabs/pi-skydive"
+    }
+  ]
+}
