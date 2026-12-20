@@ -1,0 +1,9 @@
+{
+  "name": "pi-skydive-win32-x64",
+  "version": "0.1.0",
+  "description": "Verification substitute for the Windows x64 runtime assets of pi-skydive",
+  "private": true,
+  "type": "module",
+  "files": ["assets", "manifest.json", "manifest.sig.json", "NOTICE.md"],
+  "license": "MIT"
+}

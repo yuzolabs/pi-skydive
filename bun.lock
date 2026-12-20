@@ -4,6 +4,9 @@
   "workspaces": {
     "": {
       "name": "my-repository-template",
+      "dependencies": {
+        "pi-skydive-win32-x64": "0.1.0",
+      },
       "devDependencies": {
         "@biomejs/biome": "^2.6.11",
         "@textlint-ja/textlint-rule-preset-ai-writing": "^1.7.2",
@@ -19,6 +22,10 @@
         "@earendil-works/pi-coding-agent": "*",
         "typebox": "*",
       },
+    },
+    "packages/win32-x64": {
+      "name": "pi-skydive-win32-x64",
+      "version": "0.1.0",
     },
   },
   "packages": {
@@ -789,6 +796,8 @@
     "path-scurry": ["path-scurry@2.0.2", "", { "dependencies": { "lru-cache": "^11.0.0", "minipass": "^7.1.2" } }, "sha512-3O/iVVsJAPsOnpwWIeD+d6z/7PmqApyQePUtCndjatj/9I5LylHvt5qluFaBT3I5h3r1ejfR056c+FCv+NnNXg=="],
 
     "path-to-glob-pattern": ["path-to-glob-pattern@2.0.1", "", {}, "sha512-tmciSlVyHnX0LC86+zSr+0LURw9rDPw8ilhXcmTpVUOnI6OsKdCzXQs5fTG10Bjz26IBdnKL3XIaP+QvGsk5YQ=="],
+
+    "pi-skydive-win32-x64": ["pi-skydive-win32-x64@workspace:packages/win32-x64"],
 
     "picomatch": ["picomatch@2.3.1", "", {}, "sha512-JU3teHTNjmE2VCGFzuY8EXzCDVwEqB2a8fsIvwaStHhAWJEeVd1o1QD80CU6+ZdEXXSLbSsuLwJjkCBWqRQUVA=="],
 
