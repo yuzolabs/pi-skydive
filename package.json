@@ -1,10 +1,17 @@
 {
-  "name": "my-repository-template",
+  "name": "pi-skydive",
   "version": "0.1.0",
-  "description": "GitHubのテンプレートリポジトリ",
+  "description": "Desktop operation assistant for Pi on Windows 11 x64",
   "private": true,
   "type": "module",
   "packageManager": "bun@1.3.6",
+  "workspaces": [
+    "packages/*"
+  ],
+  "files": [
+    "src",
+    "scripts/verify-integrity.ts"
+  ],
   "scripts": {
     "check": "bun run lint:md && bun run lint:docs && bun run check:ts && bun run check:py && bun run check:rust && bun run test",
     "check:ts": "bunx --no-install biome ci . && bunx --no-install tsc --noEmit && bun test src",
@@ -19,10 +26,15 @@
     "format:rust": "cd native && cargo fmt --all",
     "lint:md": "markdownlint-cli2 \"**/*.md\"",
     "lint:docs": "textlint README.md AGENTS.md \"docs/**/*.md\"",
-    "test": "uv run --no-project --with pyyaml==6.0.3 python -B -m unittest discover -s .github/tests"
+    "test": "uv run --no-project --with pyyaml==6.0.3 python -B -m unittest discover -s .github/tests",
+    "verify:integrity": "bun scripts/verify-integrity.ts",
+    "verify:install-routes": "bun scripts/verify-install-routes.ts",
+    "verify:release-policy": "bun scripts/verify-release-policy.ts"
   },
   "trustedDependencies": [],
-  "dependencies": {},
+  "dependencies": {
+    "pi-skydive-win32-x64": "0.1.0"
+  },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
     "@textlint-ja/textlint-rule-preset-ai-writing": "^1.7.2",
