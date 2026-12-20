@@ -1,7 +1,7 @@
 {
-  "name": "my-repository-template",
+  "name": "pi-skydive",
   "version": "0.1.0",
-  "description": "GitHubのテンプレートリポジトリ",
+  "description": "Desktop operation assistant for Pi on Windows 11 x64",
   "private": true,
   "type": "module",
   "packageManager": "bun@1.3.6",
@@ -37,5 +37,20 @@
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
+  },
+  "keywords": [
+    "pi-package"
+  ],
+  "files": [
+    "src",
+    "skills"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
   }
 }
