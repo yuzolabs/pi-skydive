@@ -9,7 +9,8 @@
     "NOTICE.md",
     "config.json",
     "MODEL_CARD.md",
-    "LICENSE_ATTRIBUTIONS.md"
+    "LICENSE_ATTRIBUTIONS.md",
+    "OPEN_JTALK_COPYING"
   ],
   "license": "MIT"
 }

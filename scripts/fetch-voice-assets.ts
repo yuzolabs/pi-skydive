@@ -26,6 +26,7 @@ const manifestPaths = [
   join(repoRoot, "packages", "voice-whisper-base", "manifest.json"),
   join(repoRoot, "packages", "voice-silero-vad", "manifest.json"),
   join(repoRoot, "packages", "voice-piper-plus", "manifest.json"),
+  join(repoRoot, "packages", "voice-piper-en", "manifest.json"),
 ];
 
 function assetById(assets: ManifestAsset[], id: string): ManifestAsset {
@@ -101,6 +102,10 @@ function main(): number {
 
   const whisperArchive = join(downloads, fileNameFor(assetById(assets, "whisper-cli-win-x64")));
   const piperArchive = join(downloads, fileNameFor(assetById(assets, "piper-plus-rs-cli-win-x64")));
+  const piperCsharpArchive = join(
+    downloads,
+    fileNameFor(assetById(assets, "piper-plus-cli-win-x64")),
+  );
   const dictionaryArchive = join(
     downloads,
     fileNameFor(assetById(assets, "open-jtalk-dictionary-1.11")),
@@ -108,6 +113,7 @@ function main(): number {
 
   extract(whisperArchive, join(binRoot, "whisper"));
   extract(piperArchive, join(binRoot, "piper-rs"));
+  extract(piperCsharpArchive, join(binRoot, "piper"));
   extract(dictionaryArchive, join(appData, "piper-plus"));
 
   const dictionaryEntries = readdirSync(join(appData, "piper-plus"));

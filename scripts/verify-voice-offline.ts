@@ -1,6 +1,6 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const repoRoot = resolve(import.meta.dir, "..");
@@ -9,6 +9,31 @@ const downloads = join(assetRoot, "downloads");
 const binRoot = join(assetRoot, "bin");
 const outDir = join(assetRoot, "out");
 const appData = join(assetRoot, "appdata");
+const SAMPLE_COUNT = 10;
+
+interface ManifestAsset {
+  id: string;
+  url: string;
+  sha256: string;
+  size: number;
+}
+
+interface Manifest {
+  assets: ManifestAsset[];
+}
+
+const manifestPaths = [
+  join(repoRoot, "packages", "voice-whisper-base", "manifest.json"),
+  join(repoRoot, "packages", "voice-silero-vad", "manifest.json"),
+  join(repoRoot, "packages", "voice-piper-plus", "manifest.json"),
+  join(repoRoot, "packages", "voice-piper-en", "manifest.json"),
+];
+
+function fileNameFor(asset: ManifestAsset): string {
+  const url = new URL(asset.url);
+  const baseName = decodeURIComponent(url.pathname.split("/").at(-1) ?? asset.id);
+  return `${asset.id}-${baseName}`;
+}
 
 function sha256(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -26,9 +51,10 @@ function run(
   command: string,
   args: string[],
   env: Record<string, string | undefined> = process.env,
+  cwd: string = repoRoot,
 ) {
   // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- local verification script runs fixed tools with fixed arguments
-  const result = spawnSync(command, args, { encoding: "utf8", env });
+  const result = spawnSync(command, args, { encoding: "utf8", env, cwd });
   if (result.status !== 0) {
     throw new Error(
       `command failed (${result.status}): ${command} ${args.join(" ")}\n${result.stdout}\n${result.stderr}`,
@@ -46,163 +72,268 @@ function findFile(directory: string, predicate: (path: string) => boolean): stri
   return match;
 }
 
-function verifyPinnedAssets(): void {
+function wavDurationSeconds(path: string): number {
+  const bytes = readFileSync(path);
+  if (bytes.toString("ascii", 0, 4) !== "RIFF" || bytes.toString("ascii", 8, 12) !== "WAVE") {
+    throw new Error(`${path} is not a WAV file`);
+  }
+  let offset = 12;
+  let sampleRate = 0;
+  let channels = 0;
+  let bitsPerSample = 0;
+  let dataSize = 0;
+  while (offset + 8 <= bytes.length) {
+    const chunkId = bytes.toString("ascii", offset, offset + 4);
+    const chunkSize = bytes.readUInt32LE(offset + 4);
+    const body = offset + 8;
+    if (chunkId === "fmt ") {
+      channels = bytes.readUInt16LE(body + 2);
+      sampleRate = bytes.readUInt32LE(body + 4);
+      bitsPerSample = bytes.readUInt16LE(body + 14);
+    } else if (chunkId === "data") {
+      dataSize = chunkSize;
+      break;
+    }
+    offset = body + chunkSize + (chunkSize % 2);
+  }
+  if (sampleRate === 0 || channels === 0 || bitsPerSample === 0) {
+    throw new Error(`${path} has no readable format chunk`);
+  }
+  return dataSize / (sampleRate * channels * (bitsPerSample / 8));
+}
+
+function verifyPinnedAssets(): ManifestAsset[] {
   if (!existsSync(join(appData, "piper-plus", "open_jtalk_dic_utf_8-1.11", "sys.dic"))) {
     throw new Error('missing Open JTalk dictionary; run "bun run fetch:voice-assets"');
   }
-  const checks: Array<{ path: string; sha256: string }> = [
-    {
-      path: join(downloads, "ggml-base-multilingual-ggml-base.bin"),
-      sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
-    },
-    {
-      path: join(downloads, "silero-vad-onnx-silero_vad.onnx"),
-      sha256: "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
-    },
-    {
-      path: join(downloads, "piper-plus-css10-ja-6lang-css10-ja-6lang-fp16.onnx"),
-      sha256: "5ebc51dbf897238523f3df0d6e0f6c93033bc5cda3f8602a8379ebe2a4738c42",
-    },
-    {
-      path: join(downloads, "piper-plus-css10-config-config.json"),
-      sha256: "3c613dacf139349c20159433559b2e94e6364e9a340d95245f3de6006f453fcc",
-    },
-  ];
-  for (const check of checks) {
-    if (!existsSync(check.path)) {
-      throw new Error(`missing voice asset ${check.path}; run "bun run fetch:voice-assets"`);
-    }
-    const digest = sha256(check.path);
-    if (digest !== check.sha256) {
-      throw new Error(`checksum mismatch for ${check.path}: ${digest}`);
+  const assets: ManifestAsset[] = [];
+  for (const manifestPath of manifestPaths) {
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Manifest;
+    for (const asset of manifest.assets) {
+      const path = join(downloads, fileNameFor(asset));
+      if (!existsSync(path)) {
+        throw new Error(`missing voice asset ${path}; run "bun run fetch:voice-assets"`);
+      }
+      if (statSync(path).size !== asset.size) {
+        throw new Error(`size mismatch for ${path}: ${statSync(path).size} != ${asset.size}`);
+      }
+      const digest = sha256(path);
+      if (digest !== asset.sha256) {
+        throw new Error(`checksum mismatch for ${path}: ${digest}`);
+      }
+      assets.push(asset);
     }
   }
-  console.log("asset checksums verified (whisper, silero-vad, piper-plus model and config)");
+  console.log(`asset checksums verified (${assets.length} pinned assets)`);
+  return assets;
 }
 
-function createEnglishFixture(path: string): void {
-  const escaped = path.replaceAll("'", "''");
-  const script = [
-    "Add-Type -AssemblyName System.Speech;",
-    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;",
-    `$s.SetOutputToWaveFile('${escaped}');`,
-    "$s.Speak('Please stop the operation now');",
-    "$s.Dispose();",
-  ].join(" ");
-  const result = spawnSync("powershell", ["-NoProfile", "-Command", script], { encoding: "utf8" });
-  if (result.status !== 0 || !existsSync(path) || statSync(path).size <= 44) {
-    throw new Error(`failed to create the offline English fixture: ${result.stderr}`);
+function assetPath(assets: ManifestAsset[], id: string): string {
+  const asset = assets.find((entry) => entry.id === id);
+  if (asset === undefined) {
+    throw new Error(`manifest asset is missing: ${id}`);
+  }
+  return join(downloads, fileNameFor(asset));
+}
+
+function synthesizeJapanese(
+  piperCli: string,
+  piperEnv: Record<string, string | undefined>,
+  model: string,
+  config: string,
+  output: string,
+): number {
+  const text = "止めてください、お願いします、今すぐやめてください";
+  const durations: number[] = [];
+  for (let index = 0; index < SAMPLE_COUNT; index += 1) {
+    const startedAt = performance.now();
+    run(piperCli, ["-m", model, "-c", config, "-f", output, "-t", text, "-l", "ja"], piperEnv);
+    durations.push(performance.now() - startedAt);
+  }
+  return median(durations);
+}
+
+async function synthesizeEnglishWarm(
+  piperCli: string,
+  piperEnv: Record<string, string | undefined>,
+  model: string,
+  config: string,
+  output: string,
+): Promise<number> {
+  const text = "Please stop the operation right now, I need you to stop immediately";
+  // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- local verification script runs a fixed TTS CLI
+  const child = spawn(piperCli, ["-m", model, "-c", config, "--json-input", "-s", "0"], {
+    cwd: assetRoot,
+    env: piperEnv,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  const ready = new Promise<void>((resolveReady, rejectReady) => {
+    const timer = setTimeout(() => {
+      rejectReady(new Error(`piper C# CLI did not load the model: ${stderr.slice(-500)}`));
+    }, 15_000);
+    child.stderr.on("data", () => {
+      if (stderr.includes("Model loaded")) {
+        clearTimeout(timer);
+        resolveReady();
+      }
+    });
+    child.once("error", rejectReady);
+  });
+  const sleep = (ms: number) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+  try {
+    await ready;
+    await sleep(300);
+    const durations: number[] = [];
+    for (let index = 0; index < SAMPLE_COUNT; index += 1) {
+      const relativeOutput = `out/en-timing-${index}.wav`;
+      const fullOutput = join(assetRoot, relativeOutput);
+      if (existsSync(fullOutput)) {
+        unlinkSync(fullOutput);
+      }
+      const startedAt = performance.now();
+      child.stdin.write(
+        `${JSON.stringify({ text, language: "en", output_file: relativeOutput })}\n`,
+      );
+      const deadline = Date.now() + 10_000;
+      let produced = false;
+      while (Date.now() < deadline) {
+        if (existsSync(fullOutput) && statSync(fullOutput).size > 1000) {
+          produced = true;
+          break;
+        }
+        await sleep(5);
+      }
+      if (!produced) {
+        throw new Error(
+          `piper C# CLI produced no audio for sample ${index}: ${stderr.slice(-500)}`,
+        );
+      }
+      durations.push(performance.now() - startedAt);
+    }
+    if (existsSync(output)) {
+      unlinkSync(output);
+    }
+    run(
+      piperCli,
+      ["-m", model, "-c", config, "-f", output, "-t", text, "--language", "en", "-s", "0"],
+      piperEnv,
+    );
+    return median(durations);
+  } finally {
+    child.stdin.end();
+    child.kill();
   }
 }
 
-function main(): number {
-  verifyPinnedAssets();
+async function main(): Promise<number> {
+  const assets = verifyPinnedAssets();
   mkdirSync(outDir, { recursive: true });
 
   const whisperCli = findFile(join(binRoot, "whisper"), (path) => path.endsWith("whisper-cli.exe"));
-  const piperCli = findFile(join(binRoot, "piper-rs"), (path) =>
+  const piperRsCli = findFile(join(binRoot, "piper-rs"), (path) =>
     path.endsWith("piper-plus-cli.exe"),
   );
-  const whisperModel = join(downloads, "ggml-base-multilingual-ggml-base.bin");
-  const piperModel = join(downloads, "piper-plus-css10-ja-6lang-css10-ja-6lang-fp16.onnx");
-  const piperConfig = join(downloads, "piper-plus-css10-config-config.json");
+  const piperCsharpCli = findFile(join(binRoot, "piper"), (path) =>
+    path.endsWith("PiperPlus.Cli.exe"),
+  );
+  const whisperModel = assetPath(assets, "ggml-base-multilingual");
+  const sileroModel = assetPath(assets, "silero-vad-onnx");
+  const jaModel = assetPath(assets, "piper-plus-css10-ja-6lang");
+  const jaConfig = assetPath(assets, "piper-plus-css10-config");
+  const enModel = assetPath(assets, "piper-en-libritts-r-medium");
+  const enConfig = assetPath(assets, "piper-en-libritts-r-config");
   const piperEnv = { ...process.env, APPDATA: appData };
 
   const jaWav = join(outDir, "ja.wav");
-  const ttsDurations: number[] = [];
-  for (let index = 0; index < 5; index += 1) {
-    const startedAt = performance.now();
-    run(
-      piperCli,
-      [
-        "-m",
-        piperModel,
-        "-c",
-        piperConfig,
-        "-f",
-        jaWav,
-        "-t",
-        "止めてください、お願いします",
-        "-l",
-        "ja",
-      ],
-      piperEnv,
-    );
-    ttsDurations.push(performance.now() - startedAt);
-  }
-  const ttsMedian = median(ttsDurations);
-  console.log(`ja TTS median ${ttsMedian.toFixed(0)} ms (5 samples)`);
-  if (ttsMedian > 1000) {
-    throw new Error(`ja TTS median ${ttsMedian} ms exceeds 1000 ms`);
+  const jaTtsMedian = synthesizeJapanese(piperRsCli, piperEnv, jaModel, jaConfig, jaWav);
+  console.log(`ja TTS median ${jaTtsMedian.toFixed(0)} ms (${SAMPLE_COUNT} samples)`);
+  if (jaTtsMedian > 1000) {
+    throw new Error(`ja TTS median ${jaTtsMedian} ms exceeds 1000 ms`);
   }
 
   const enWav = join(outDir, "en.wav");
-  createEnglishFixture(enWav);
-
-  const jaAsrDurations: number[] = [];
-  let jaText = "";
-  for (let index = 0; index < 5; index += 1) {
-    const startedAt = performance.now();
-    const result = run(whisperCli, ["-m", whisperModel, "-f", jaWav, "-l", "ja", "-nt"]);
-    jaAsrDurations.push(performance.now() - startedAt);
-    jaText = result.stdout.trim();
-  }
-  const jaAsrMedian = median(jaAsrDurations);
-  console.log(`ja ASR median ${jaAsrMedian.toFixed(0)} ms: ${jaText}`);
-  if (jaAsrMedian > 2000) {
-    throw new Error(`ja ASR median ${jaAsrMedian} ms exceeds 2000 ms`);
-  }
-  if (!jaText.includes("お願い") && !jaText.includes("止め") && !jaText.includes("留め")) {
-    throw new Error(`ja ASR text did not match the spoken phrase: ${jaText}`);
-  }
-
-  const enAsrDurations: number[] = [];
-  let enText = "";
-  for (let index = 0; index < 5; index += 1) {
-    const startedAt = performance.now();
-    const result = run(whisperCli, ["-m", whisperModel, "-f", enWav, "-l", "en", "-nt"]);
-    enAsrDurations.push(performance.now() - startedAt);
-    enText = result.stdout.trim();
-  }
-  const enAsrMedian = median(enAsrDurations);
-  console.log(`en ASR median ${enAsrMedian.toFixed(0)} ms: ${enText}`);
-  if (enAsrMedian > 2000) {
-    throw new Error(`en ASR median ${enAsrMedian} ms exceeds 2000 ms`);
-  }
-  if (!enText.toLowerCase().includes("stop")) {
-    throw new Error(`en ASR text did not match the spoken phrase: ${enText}`);
-  }
-
-  const enTts = spawnSync(
-    piperCli,
-    [
-      "-m",
-      piperModel,
-      "-c",
-      piperConfig,
-      "-f",
-      join(outDir, "en-tts.wav"),
-      "-t",
-      "Stop now",
-      "-l",
-      "en",
-    ],
-    { encoding: "utf8", env: piperEnv },
+  const enTtsMedian = await synthesizeEnglishWarm(
+    piperCsharpCli,
+    piperEnv,
+    enModel,
+    enConfig,
+    enWav,
   );
-  if (enTts.status === 0) {
-    console.log("en TTS: synthesized with the css10 model");
-  } else {
-    const reason = (enTts.stderr || enTts.stdout).trim().split(/\r?\n/).at(-1) ?? "unknown error";
-    console.log(`en TTS: unsupported by piper-plus-rs + css10 model (${reason})`);
+  console.log(
+    `en TTS median ${enTtsMedian.toFixed(0)} ms (${SAMPLE_COUNT} samples, model resident)`,
+  );
+  if (enTtsMedian > 1000) {
+    throw new Error(`en TTS median ${enTtsMedian} ms exceeds 1000 ms`);
   }
+
+  for (const [label, wavPath] of [
+    ["ja", jaWav],
+    ["en", enWav],
+  ] as const) {
+    const duration = wavDurationSeconds(wavPath);
+    console.log(`${label} fixture duration ${duration.toFixed(2)} s`);
+    if (duration < 2.8 || duration > 4.5) {
+      throw new Error(`${label} fixture duration ${duration} s is not about 3 seconds`);
+    }
+  }
+
+  for (const [label, wavPath, expected] of [
+    ["ja", jaWav, ["お願い", "止め", "留め"]],
+    ["en", enWav, ["stop"]],
+  ] as const) {
+    const durations: number[] = [];
+    let text = "";
+    for (let index = 0; index < SAMPLE_COUNT; index += 1) {
+      const startedAt = performance.now();
+      const result = run(whisperCli, ["-m", whisperModel, "-f", wavPath, "-l", "auto", "-nt"]);
+      durations.push(performance.now() - startedAt);
+      text = result.stdout.trim();
+    }
+    const asrMedian = median(durations);
+    console.log(`${label} ASR (auto language) median ${asrMedian.toFixed(0)} ms: ${text}`);
+    if (asrMedian > 2000) {
+      throw new Error(`${label} ASR median ${asrMedian} ms exceeds 2000 ms`);
+    }
+    const normalized = label === "en" ? text.toLowerCase() : text;
+    if (!expected.some((token) => normalized.includes(token))) {
+      throw new Error(`${label} ASR text did not match the spoken phrase: ${text}`);
+    }
+  }
+
+  const silero = run(
+    "uv",
+    [
+      "run",
+      "--no-project",
+      "--with",
+      "onnxruntime==1.32.0",
+      "--with",
+      "numpy==2.5.5",
+      "python",
+      join(repoRoot, "scripts", "verify_silero_vad.py"),
+      sileroModel,
+      jaWav,
+      enWav,
+    ],
+    process.env,
+  );
+  console.log(silero.stdout.trim());
 
   console.log(`OK offline voice verification completed under ${outDir}`);
   return 0;
 }
 
-try {
-  process.exitCode = main();
-} catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
-}
+main().then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (error: unknown) => {
+    console.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
+    process.exitCode = 1;
+  },
+);
