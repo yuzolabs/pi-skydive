@@ -276,6 +276,11 @@ async function startGitServer(tempRoot: string): Promise<GitServer> {
   mkdirSync(dirname(bareDir), { recursive: true });
 
   for (const relativePath of listing.stdout.split("\0").filter((entry) => entry.length > 0)) {
+    // The Git tag carries the extension only. Runtime assets are published to npm first and
+    // resolved from the registry, never from a workspace inside the cloned repository.
+    if (relativePath === "packages" || relativePath.startsWith("packages/")) {
+      continue;
+    }
     const sourcePath = join(repoRoot, relativePath);
     if (!existsSync(sourcePath)) {
       continue;
@@ -293,6 +298,7 @@ async function startGitServer(tempRoot: string): Promise<GitServer> {
     unknown
   >;
   delete verificationManifest.devDependencies;
+  delete verificationManifest.workspaces;
   writeFileSync(verificationManifestPath, `${JSON.stringify(verificationManifest, null, 2)}\n`);
 
   runChecked("git", ["init", "-q"], { cwd: workDir });
@@ -405,7 +411,7 @@ function verifyRoute(route: string, agentDirectory: string): RouteResult {
   console.log(`${route}: ${verifyResult.stdout.trim()}`);
 
   const durations: number[] = [];
-  for (let index = 0; index < 5; index += 1) {
+  for (let index = 0; index < 10; index += 1) {
     const startedAt = performance.now();
     runChecked("bun", [verifier], { cwd: installedRoot });
     durations.push(performance.now() - startedAt);
@@ -414,6 +420,10 @@ function verifyRoute(route: string, agentDirectory: string): RouteResult {
 
   const require = createRequire(join(installedRoot, "package.json"));
   const assetRoot = dirname(require.resolve("pi-skydive-win32-x64/package.json"));
+  const normalizedAssetRoot = assetRoot.replaceAll("\\", "/");
+  if (!normalizedAssetRoot.includes("/node_modules/")) {
+    throw new Error(`${route}: asset package was not resolved from node_modules (${assetRoot})`);
+  }
 
   const tamperedRoot = join(agentDirectory, "tampered-assets");
   rmSync(tamperedRoot, { recursive: true, force: true });
