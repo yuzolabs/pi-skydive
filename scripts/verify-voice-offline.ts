@@ -1,6 +1,14 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 
 const repoRoot = resolve(import.meta.dir, "..");
@@ -70,6 +78,34 @@ function findFile(directory: string, predicate: (path: string) => boolean): stri
     throw new Error(`no matching file under ${directory}`);
   }
   return match;
+}
+
+function isCompleteWav(path: string): boolean {
+  if (!existsSync(path)) {
+    return false;
+  }
+  const size = statSync(path).size;
+  if (size < 44) {
+    return false;
+  }
+  const bytes = readFileSync(path);
+  if (bytes.toString("ascii", 0, 4) !== "RIFF" || bytes.toString("ascii", 8, 12) !== "WAVE") {
+    return false;
+  }
+  if (bytes.readUInt32LE(4) + 8 !== size) {
+    return false;
+  }
+  let offset = 12;
+  while (offset + 8 <= size) {
+    const chunkId = bytes.toString("ascii", offset, offset + 4);
+    const chunkSize = bytes.readUInt32LE(offset + 4);
+    const body = offset + 8;
+    if (chunkId === "data") {
+      return body + chunkSize <= size;
+    }
+    offset = body + chunkSize + (chunkSize % 2);
+  }
+  return false;
 }
 
 function wavDurationSeconds(path: string): number {
@@ -161,12 +197,16 @@ async function synthesizeEnglishWarm(
   output: string,
 ): Promise<number> {
   const text = "Please stop the operation right now, I need you to stop immediately";
-  // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- local verification script runs a fixed TTS CLI
-  const child = spawn(piperCli, ["-m", model, "-c", config, "--json-input", "-s", "0"], {
-    cwd: assetRoot,
-    env: piperEnv,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  const child = spawn(
+    // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process -- local verification script runs a fixed TTS CLI
+    piperCli,
+    ["-m", model, "-c", config, "--json-input", "--language", "en", "-s", "0"],
+    {
+      cwd: assetRoot,
+      env: piperEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
   let stderr = "";
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk: string) => {
@@ -189,6 +229,7 @@ async function synthesizeEnglishWarm(
     await ready;
     await sleep(300);
     const durations: number[] = [];
+    let lastSample: string | null = null;
     for (let index = 0; index < SAMPLE_COUNT; index += 1) {
       const relativeOutput = `out/en-timing-${index}.wav`;
       const fullOutput = join(assetRoot, relativeOutput);
@@ -202,7 +243,7 @@ async function synthesizeEnglishWarm(
       const deadline = Date.now() + 10_000;
       let produced = false;
       while (Date.now() < deadline) {
-        if (existsSync(fullOutput) && statSync(fullOutput).size > 1000) {
+        if (isCompleteWav(fullOutput)) {
           produced = true;
           break;
         }
@@ -210,19 +251,25 @@ async function synthesizeEnglishWarm(
       }
       if (!produced) {
         throw new Error(
-          `piper C# CLI produced no audio for sample ${index}: ${stderr.slice(-500)}`,
+          `piper C# CLI produced no complete audio for sample ${index}: ${stderr.slice(-500)}`,
         );
       }
       durations.push(performance.now() - startedAt);
+      const sampleDuration = wavDurationSeconds(fullOutput);
+      if (sampleDuration < 2.8 || sampleDuration > 4.5) {
+        throw new Error(
+          `en timing sample ${index} duration ${sampleDuration} s is not about 3 seconds`,
+        );
+      }
+      lastSample = fullOutput;
+    }
+    if (lastSample === null) {
+      throw new Error("piper C# CLI produced no samples");
     }
     if (existsSync(output)) {
       unlinkSync(output);
     }
-    run(
-      piperCli,
-      ["-m", model, "-c", config, "-f", output, "-t", text, "--language", "en", "-s", "0"],
-      piperEnv,
-    );
+    copyFileSync(lastSample, output);
     return median(durations);
   } finally {
     child.stdin.end();
@@ -309,6 +356,7 @@ async function main(): Promise<number> {
     "uv",
     [
       "run",
+      "--offline",
       "--no-project",
       "--with",
       "onnxruntime==1.32.0",

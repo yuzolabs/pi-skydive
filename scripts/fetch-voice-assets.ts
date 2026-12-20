@@ -120,6 +120,25 @@ function main(): number {
   if (!dictionaryEntries.some((entry) => entry.startsWith("open_jtalk_dic_utf_8-1.11"))) {
     throw new Error("Open JTalk dictionary was not extracted");
   }
+  const uvCache = spawnSync(
+    "uv",
+    [
+      "run",
+      "--no-project",
+      "--with",
+      "onnxruntime==1.32.0",
+      "--with",
+      "numpy==2.5.5",
+      "python",
+      "-c",
+      "import onnxruntime, numpy",
+    ],
+    { encoding: "utf8" },
+  );
+  if (uvCache.status !== 0) {
+    throw new Error(`failed to cache Python verification dependencies: ${uvCache.stderr}`);
+  }
+  console.log("python verification dependencies cached for offline runs");
   console.log(`voice assets ready under ${assetRoot}`);
   return 0;
 }
