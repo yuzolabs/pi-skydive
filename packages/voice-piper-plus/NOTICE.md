@@ -1,0 +1,30 @@
+# Third-party notices
+
+- Piper Plus runtime (MIT License, Copyright (c) 2022 Michael Hansen, Copyright (c) 2025 ayutaz)
+  - Source: https://github.com/ayutaz/piper-plus/tree/v2.1.0
+  - Binary used for local verification: piper-plus-rs-cli-win-x64.zip (0.5.4)
+  - SHA-256: 182dd830ecce77b734ed28484b2a7d8f4827e1c8cff2ab57e34701e05c257627
+- Piper Plus C# CLI (MIT License, Copyright (c) 2022 Michael Hansen, Copyright (c) 2025 ayutaz)
+  - Source: https://github.com/ayutaz/piper-plus/tree/v2.1.0
+  - Binary: piper-plus-cli-win-x64.zip (20,555,531 bytes)
+  - SHA-256: 7938646ff7969a5b4c762295139abb363de98a17e585e154957d82c41cc14da0
+- ONNX Runtime (MIT License, Copyright (c) Microsoft Corporation)
+  - Source: https://github.com/microsoft/onnxruntime
+  - `piper-plus-cli-win-x64.zip` に同梱される `onnxruntime.dll` と、`piper-plus-rs-cli-win-x64.zip` が利用する ONNX Runtime の帰属
+- 音素変換: Piper Plus multilingual G2P (MIT License)
+  - Source: https://github.com/ayutaz/piper-plus/tree/v2.1.0
+  - Attribution: ayutaz, Kyubyong Park
+  - g2p-en 由来の Apache-2.0 推論コードと Tacotron MIT notice を含み、espeak-ng には依存しない
+- Piper Plus CSS10 Japanese multilingual model
+  - Source: https://huggingface.co/ayousanz/piper-plus-css10-ja-6lang/tree/bd0d812d4db9182ecdb907ef074becf9e230c17f
+  - License: css10-public-domain (CSS10 dataset, https://github.com/Kyubyong/css10) のほか、学習データに以下を含む
+    - CC-BY-SA-4.0: moe-speech-20speakers (pending maintainer review)
+    - CC-BY-4.0: LibriTTS-R, CML-TTS, tsukuyomi-chan-corpus
+    - Apache-2.0: AISHELL-3
+  - File: css10-ja-6lang-fp16.onnx (39,652,717 bytes)
+  - SHA-256: 5ebc51dbf897238523f3df0d6e0f6c93033bc5cda3f8602a8379ebe2a4738c42
+  - Training data and pending license reviews are listed in MODEL_CARD.md and LICENSE_ATTRIBUTIONS.md.
+- Open JTalk dictionary 1.11 (Modified BSD License, Copyright (c) 2009 Nara Institute of Science and Technology)
+  - Source: https://github.com/r9y9/open_jtalk/releases/download/v1.11.1/open_jtalk_dic_utf_8-1.11.tar.gz
+  - SHA-256: fe6ba0e43542cef98339abdffd903e062008ea170b04e7e2a35da805902f382a
+  - The dictionary COPYING file is reproduced in this directory as OPEN_JTALK_COPYING.

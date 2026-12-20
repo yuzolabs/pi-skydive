@@ -1,3 +1,4 @@
+mod audio;
 mod ipc;
 
 const PACKAGE_NAME: &str = "pi-skydive-native";

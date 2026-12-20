@@ -1,0 +1,9 @@
+{
+  "name": "pi-skydive-voice-whisper-base",
+  "version": "0.1.0",
+  "description": "Pinned whisper.cpp base multilingual model manifest for pi-skydive",
+  "private": true,
+  "type": "module",
+  "files": ["manifest.json", "NOTICE.md"],
+  "license": "MIT"
+}

@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "package": {
+    "name": "pi-skydive-voice-silero-vad",
+    "version": "0.1.0"
+  },
+  "assets": [
+    {
+      "id": "silero-vad-onnx",
+      "kind": "model",
+      "url": "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx",
+      "sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+      "size": 2204103,
+      "provenance": {
+        "source": "https://github.com/snakers4/silero-vad",
+        "revision": "v6.3"
+      },
+      "notice": {
+        "component": "Silero VAD",
+        "license": "MIT",
+        "source": "https://github.com/snakers4/silero-vad/tree/v6.3",
+        "attribution": "Silero Team"
+      }
+    }
+  ],
+  "notices": [
+    {
+      "component": "Silero VAD",
+      "license": "MIT",
+      "source": "https://github.com/snakers4/silero-vad/tree/v6.3",
+      "attribution": "Silero Team"
+    }
+  ]
+}

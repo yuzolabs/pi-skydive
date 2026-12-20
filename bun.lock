@@ -23,6 +23,22 @@
         "typebox": "*",
       },
     },
+    "packages/voice-piper-en": {
+      "name": "pi-skydive-voice-piper-en",
+      "version": "0.1.0",
+    },
+    "packages/voice-piper-plus": {
+      "name": "pi-skydive-voice-piper-plus",
+      "version": "0.1.0",
+    },
+    "packages/voice-silero-vad": {
+      "name": "pi-skydive-voice-silero-vad",
+      "version": "0.1.0",
+    },
+    "packages/voice-whisper-base": {
+      "name": "pi-skydive-voice-whisper-base",
+      "version": "0.1.0",
+    },
     "packages/win32-x64": {
       "name": "pi-skydive-win32-x64",
       "version": "0.1.0",
@@ -796,6 +812,14 @@
     "path-scurry": ["path-scurry@2.0.2", "", { "dependencies": { "lru-cache": "^11.0.0", "minipass": "^7.1.2" } }, "sha512-3O/iVVsJAPsOnpwWIeD+d6z/7PmqApyQePUtCndjatj/9I5LylHvt5qluFaBT3I5h3r1ejfR056c+FCv+NnNXg=="],
 
     "path-to-glob-pattern": ["path-to-glob-pattern@2.0.1", "", {}, "sha512-tmciSlVyHnX0LC86+zSr+0LURw9rDPw8ilhXcmTpVUOnI6OsKdCzXQs5fTG10Bjz26IBdnKL3XIaP+QvGsk5YQ=="],
+
+    "pi-skydive-voice-piper-en": ["pi-skydive-voice-piper-en@workspace:packages/voice-piper-en"],
+
+    "pi-skydive-voice-piper-plus": ["pi-skydive-voice-piper-plus@workspace:packages/voice-piper-plus"],
+
+    "pi-skydive-voice-silero-vad": ["pi-skydive-voice-silero-vad@workspace:packages/voice-silero-vad"],
+
+    "pi-skydive-voice-whisper-base": ["pi-skydive-voice-whisper-base@workspace:packages/voice-whisper-base"],
 
     "pi-skydive-win32-x64": ["pi-skydive-win32-x64@workspace:packages/win32-x64"],
 
