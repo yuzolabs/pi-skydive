@@ -19,7 +19,9 @@
     "format:rust": "cd native && cargo fmt --all",
     "lint:md": "markdownlint-cli2 \"**/*.md\"",
     "lint:docs": "textlint README.md AGENTS.md \"docs/**/*.md\"",
-    "test": "uv run --no-project --with pyyaml==6.0.3 python -B -m unittest discover -s .github/tests"
+    "test": "uv run --no-project --with pyyaml==6.0.3 python -B -m unittest discover -s .github/tests",
+    "fetch:voice-assets": "bun scripts/fetch-voice-assets.ts",
+    "verify:voice-offline": "bun scripts/verify-voice-offline.ts"
   },
   "trustedDependencies": [],
   "dependencies": {},
