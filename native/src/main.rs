@@ -1,3 +1,4 @@
+mod audio;
 const PACKAGE_NAME: &str = "pi-skydive-native";
 
 fn main() {
