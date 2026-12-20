@@ -79,8 +79,11 @@ jobs:
           bun install --frozen-lockfile --ignore-scripts
           bunx --no-install markdownlint-cli2 --version
           bunx --no-install textlint --version
+          bunx --no-install biome --version
+          bunx --no-install tsc --version
           uv sync --locked --group dev
           uv run --no-sync prek --version
+          uv run --no-sync ruff --version
       - name: Test Dependabot auto-merge guards
         run: bun run test
 
@@ -97,10 +100,75 @@ jobs:
       # actions.lock とワークフローの一致、ロックしたコミットの上流での有効性を検証する
       - uses: github/gh-actions-lock@verify/v0.5.1
 
+  typescript:
+    name: typescript
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2.2.0
+      - name: Install dependencies and run TypeScript and docs checks
+        run: |
+          bun install --frozen-lockfile --ignore-scripts
+          bun run lint:md
+          bun run lint:docs
+          bunx --no-install biome ci .
+          bunx --no-install tsc --noEmit
+          bun test src
+
+  python:
+    name: python
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+      - name: Install dependencies and run Python checks
+        run: |
+          uv sync --locked --group dev
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
+          uv run --no-project --with pyyaml==6.0.3 python -B -m unittest discover -s .github/tests -v
+
+  rust:
+    name: rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@v2.90.19
+        with:
+          tool: cargo-deny@0.22.3
+          checksum: "true"
+          fallback: none
+      - name: Run Rust checks
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo deny check
+
   dependency-update-ci:
     # Require this exact check from the GitHub Actions App in the main ruleset.
     name: dependency-update-ci
-    needs: [gitleaks, semgrep, zizmor, dependency-validation, lockfile]
+    needs: [gitleaks, semgrep, zizmor, dependency-validation, lockfile, typescript, python, rust]
     if: always()
     runs-on: ubuntu-slim
     timeout-minutes: 2

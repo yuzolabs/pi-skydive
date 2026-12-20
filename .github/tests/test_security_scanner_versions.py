@@ -1,12 +1,11 @@
 """Keep the CI security scanners on the releases pinned by the pre-commit hooks."""
 
-from pathlib import Path
 import re
 import shlex
 import unittest
+from pathlib import Path
 
 import yaml
-
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 PRE_COMMIT_TEXT = (REPOSITORY_ROOT / ".pre-commit-config.yaml").read_text()
@@ -15,14 +14,28 @@ SECURITY_JOBS = yaml.safe_load(
     (REPOSITORY_ROOT / ".github/workflows/security-scan.yml").read_text()
 )["jobs"]
 HOOKS = [hook for repo in PRE_COMMIT["repos"] for hook in repo["hooks"]]
+ALLOWED_LOCAL_HOOKS = {
+    "biome-check",
+    "ruff-check",
+    "ruff-format-check",
+    "cargo-fmt-check",
+    "tsc-typecheck",
+    "ts-test",
+    "python-guard-tests",
+    "cargo-clippy",
+    "cargo-test",
+    "cargo-deny",
+}
+UPSTREAM_SKILLS_EXCLUDE = r"^\.agents/skills/(agent-browser|skill-creator)/"
 
 
 def hook_release(repository_url):
     """Return the release recorded in the `# frozen:` comment of a hook repository."""
-    match = re.search(
-        rf"- repo: {re.escape(repository_url)}\n\s+rev: [0-9a-f]{{40}} # frozen: v(\d+\.\d+\.\d+)\n",
-        PRE_COMMIT_TEXT,
+    pattern = (
+        rf"- repo: {re.escape(repository_url)}\n"
+        r"\s+rev: [0-9a-f]{40} # frozen: v(\d+\.\d+\.\d+)\n"
     )
+    match = re.search(pattern, PRE_COMMIT_TEXT)
     if match is None:
         raise AssertionError(f"{repository_url} is not pinned with a frozen release comment")
     return match.group(1)
@@ -31,7 +44,8 @@ def hook_release(repository_url):
 def find_step(job_name, action):
     """Return the single step of a security job that uses the given action."""
     steps = [
-        step for step in SECURITY_JOBS[job_name]["steps"]
+        step
+        for step in SECURITY_JOBS[job_name]["steps"]
         if step.get("uses", "").startswith(f"{action}@")
     ]
     if len(steps) != 1:
@@ -54,10 +68,32 @@ def hook_stages(hook):
 
 class SecurityScannerVersionTests(unittest.TestCase):
     def test_hook_revisions_are_commits_with_frozen_release_comments(self):
-        revisions = [line.strip() for line in PRE_COMMIT_TEXT.splitlines() if line.strip().startswith("rev:")]
-        self.assertEqual(len(revisions), len(PRE_COMMIT["repos"]))
+        remote_repos = [repo for repo in PRE_COMMIT["repos"] if repo["repo"] != "local"]
+        local_repos = [repo for repo in PRE_COMMIT["repos"] if repo["repo"] == "local"]
+        self.assertEqual(len(remote_repos), 4)
+        self.assertEqual(len(local_repos), 1)
+        revisions = [
+            line.strip() for line in PRE_COMMIT_TEXT.splitlines() if line.strip().startswith("rev:")
+        ]
+        self.assertEqual(len(revisions), len(remote_repos))
         for revision in revisions:
             self.assertRegex(revision, r"^rev: [0-9a-f]{40} # frozen: v\d+\.\d+\.\d+$")
+
+    def test_local_hooks_match_allowlist_and_upstream_excludes(self):
+        local_repos = [repo for repo in PRE_COMMIT["repos"] if repo["repo"] == "local"]
+        self.assertEqual(len(local_repos), 1)
+        local_hooks = local_repos[0]["hooks"]
+        self.assertEqual({hook["id"] for hook in local_hooks}, ALLOWED_LOCAL_HOOKS)
+        for hook in local_hooks:
+            self.assertEqual(hook["language"], "system")
+            if hook["id"] in {"biome-check", "ruff-check", "ruff-format-check"}:
+                self.assertEqual(hook.get("exclude"), UPSTREAM_SKILLS_EXCLUDE)
+
+    def test_rust_job_pins_cargo_deny_with_checksum(self):
+        step = find_step("rust", "taiki-e/install-action")
+        self.assertRegex(step["with"]["tool"], r"^cargo-deny@\d+\.\d+\.\d+$")
+        self.assertEqual(step["with"]["checksum"], "true")
+        self.assertEqual(step["with"]["fallback"], "none")
 
     def test_semgrep_container_matches_pre_commit_release(self):
         image = SECURITY_JOBS["semgrep"]["container"]["image"]
