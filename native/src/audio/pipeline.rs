@@ -23,8 +23,19 @@ impl Language {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecognitionResult {
+    pub language: Language,
+    pub text: String,
+}
+
 pub trait RecognitionEngine {
-    fn recognize(&self, pcm: &[i16], language: Language) -> Result<String, String>;
+    /// Recognizes one utterance. `requested_language` is `None` for automatic language detection.
+    fn recognize(
+        &self,
+        pcm: &[i16],
+        requested_language: Option<Language>,
+    ) -> Result<RecognitionResult, String>;
 }
 
 pub trait SynthesisEngine {
@@ -41,7 +52,7 @@ pub struct Utterance {
 
 pub struct VoicePipeline<'a> {
     gate: VoiceActivityGate,
-    recognition_language: Language,
+    recognition_language: Option<Language>,
     output_language: Language,
     recognizer: &'a dyn RecognitionEngine,
     synthesizer: &'a dyn SynthesisEngine,
@@ -52,7 +63,7 @@ impl<'a> VoicePipeline<'a> {
     pub fn new(
         vad_config: VadConfig,
         loopback_tail_frames: usize,
-        recognition_language: Language,
+        recognition_language: Option<Language>,
         output_language: Language,
         recognizer: &'a dyn RecognitionEngine,
         synthesizer: &'a dyn SynthesisEngine,
@@ -91,11 +102,11 @@ impl<'a> VoicePipeline<'a> {
                 self.utterance_frames.clear();
                 let reply = self
                     .synthesizer
-                    .synthesize(&recognized, self.output_language)?;
+                    .synthesize(&recognized.text, self.output_language)?;
                 let reply_audio = reply.clone();
                 let utterance = Utterance {
-                    input_language: self.recognition_language,
-                    recognized,
+                    input_language: recognized.language,
+                    recognized: recognized.text,
                     output_language: self.output_language,
                     reply_audio,
                 };
@@ -110,21 +121,25 @@ impl<'a> VoicePipeline<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Language, RecognitionEngine, SynthesisEngine, VoicePipeline};
+    use super::{Language, RecognitionEngine, RecognitionResult, SynthesisEngine, VoicePipeline};
     use crate::audio::vad::{FRAME_SAMPLES, VadConfig};
 
     struct FixedRecognizer {
-        text: String,
-        seen_languages: std::cell::RefCell<Vec<Language>>,
+        result: RecognitionResult,
+        seen_requests: std::cell::RefCell<Vec<Option<Language>>>,
     }
 
     impl RecognitionEngine for FixedRecognizer {
-        fn recognize(&self, pcm: &[i16], language: Language) -> Result<String, String> {
+        fn recognize(
+            &self,
+            pcm: &[i16],
+            requested_language: Option<Language>,
+        ) -> Result<RecognitionResult, String> {
             if pcm.is_empty() {
                 return Err("empty utterance".to_string());
             }
-            self.seen_languages.borrow_mut().push(language);
-            Ok(self.text.clone())
+            self.seen_requests.borrow_mut().push(requested_language);
+            Ok(self.result.clone())
         }
     }
 
@@ -184,8 +199,11 @@ mod tests {
     #[test]
     fn silence_and_noise_produce_no_utterance() {
         let recognizer = FixedRecognizer {
-            text: "should not run".to_string(),
-            seen_languages: std::cell::RefCell::new(Vec::new()),
+            result: RecognitionResult {
+                language: Language::Japanese,
+                text: "should not run".to_string(),
+            },
+            seen_requests: std::cell::RefCell::new(Vec::new()),
         };
         let synthesizer = FixedSynthesizer {
             seen_languages: std::cell::RefCell::new(Vec::new()),
@@ -193,7 +211,7 @@ mod tests {
         let mut pipeline = VoicePipeline::new(
             VadConfig::default(),
             2,
-            Language::Japanese,
+            None,
             Language::Japanese,
             &recognizer,
             &synthesizer,
@@ -212,47 +230,51 @@ mod tests {
                     .is_none()
             );
         }
-        assert!(recognizer.seen_languages.borrow().is_empty());
+        assert!(recognizer.seen_requests.borrow().is_empty());
         assert!(synthesizer.seen_languages.borrow().is_empty());
     }
 
     #[test]
-    fn short_japanese_utterance_is_recognized_and_answered() {
-        let recognizer = FixedRecognizer {
-            text: "止めて".to_string(),
-            seen_languages: std::cell::RefCell::new(Vec::new()),
-        };
-        let synthesizer = FixedSynthesizer {
-            seen_languages: std::cell::RefCell::new(Vec::new()),
-        };
-        let mut pipeline = VoicePipeline::new(
-            VadConfig::default(),
-            2,
-            Language::Japanese,
-            Language::Japanese,
-            &recognizer,
-            &synthesizer,
-        );
-        let result = run_utterance(&mut pipeline);
-        let utterance = result.expect("utterance");
-        assert_eq!(utterance.recognized, "止めて");
-        assert_eq!(utterance.input_language, Language::Japanese);
-        assert_eq!(utterance.output_language, Language::Japanese);
-        assert_eq!(
-            recognizer.seen_languages.borrow().as_slice(),
-            &[Language::Japanese]
-        );
-        assert_eq!(
-            synthesizer.seen_languages.borrow().as_slice(),
-            &[Language::Japanese]
-        );
+    fn automatic_detection_accepts_japanese_and_english_input() {
+        for (detected, text) in [(Language::Japanese, "止めて"), (Language::English, "Stop")] {
+            let recognizer = FixedRecognizer {
+                result: RecognitionResult {
+                    language: detected,
+                    text: text.to_string(),
+                },
+                seen_requests: std::cell::RefCell::new(Vec::new()),
+            };
+            let synthesizer = FixedSynthesizer {
+                seen_languages: std::cell::RefCell::new(Vec::new()),
+            };
+            let mut pipeline = VoicePipeline::new(
+                VadConfig::default(),
+                2,
+                None,
+                Language::Japanese,
+                &recognizer,
+                &synthesizer,
+            );
+            let utterance = run_utterance(&mut pipeline).expect("utterance");
+            assert_eq!(utterance.input_language, detected);
+            assert_eq!(utterance.recognized, text);
+            assert_eq!(utterance.output_language, Language::Japanese);
+            assert_eq!(recognizer.seen_requests.borrow().as_slice(), &[None]);
+            assert_eq!(
+                synthesizer.seen_languages.borrow().as_slice(),
+                &[Language::Japanese]
+            );
+        }
     }
 
     #[test]
-    fn english_input_keeps_the_configured_output_language() {
+    fn explicit_language_request_is_forwarded_and_output_language_stays_fixed() {
         let recognizer = FixedRecognizer {
-            text: "Stop".to_string(),
-            seen_languages: std::cell::RefCell::new(Vec::new()),
+            result: RecognitionResult {
+                language: Language::English,
+                text: "Stop".to_string(),
+            },
+            seen_requests: std::cell::RefCell::new(Vec::new()),
         };
         let synthesizer = FixedSynthesizer {
             seen_languages: std::cell::RefCell::new(Vec::new()),
@@ -260,15 +282,18 @@ mod tests {
         let mut pipeline = VoicePipeline::new(
             VadConfig::default(),
             2,
-            Language::English,
+            Some(Language::English),
             Language::Japanese,
             &recognizer,
             &synthesizer,
         );
-        let result = run_utterance(&mut pipeline);
-        let utterance = result.expect("utterance");
+        let utterance = run_utterance(&mut pipeline).expect("utterance");
         assert_eq!(utterance.input_language, Language::English);
         assert_eq!(utterance.output_language, Language::Japanese);
+        assert_eq!(
+            recognizer.seen_requests.borrow().as_slice(),
+            &[Some(Language::English)]
+        );
         assert_eq!(
             synthesizer.seen_languages.borrow().as_slice(),
             &[Language::Japanese]
@@ -278,8 +303,11 @@ mod tests {
     #[test]
     fn echo_during_playback_tail_is_not_recognized_as_a_new_utterance() {
         let recognizer = FixedRecognizer {
-            text: "Stop".to_string(),
-            seen_languages: std::cell::RefCell::new(Vec::new()),
+            result: RecognitionResult {
+                language: Language::English,
+                text: "Stop".to_string(),
+            },
+            seen_requests: std::cell::RefCell::new(Vec::new()),
         };
         let synthesizer = FixedSynthesizer {
             seen_languages: std::cell::RefCell::new(Vec::new()),
@@ -287,14 +315,14 @@ mod tests {
         let mut pipeline = VoicePipeline::new(
             VadConfig::default(),
             3,
-            Language::English,
+            None,
             Language::English,
             &recognizer,
             &synthesizer,
         );
         let first = run_utterance(&mut pipeline);
         assert!(first.is_some());
-        let recognized_before = recognizer.seen_languages.borrow().len();
+        let recognized_before = recognizer.seen_requests.borrow().len();
         for _ in 0..3 {
             assert!(
                 pipeline
@@ -303,11 +331,11 @@ mod tests {
                     .is_none()
             );
         }
-        assert_eq!(recognizer.seen_languages.borrow().len(), recognized_before);
+        assert_eq!(recognizer.seen_requests.borrow().len(), recognized_before);
         let next = run_utterance(&mut pipeline);
         assert!(next.is_some());
         assert_eq!(
-            recognizer.seen_languages.borrow().len(),
+            recognizer.seen_requests.borrow().len(),
             recognized_before + 1
         );
     }
