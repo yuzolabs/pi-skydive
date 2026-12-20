@@ -19,7 +19,9 @@
     "format:rust": "cd native && cargo fmt --all",
     "lint:md": "markdownlint-cli2 \"**/*.md\"",
     "lint:docs": "textlint README.md AGENTS.md \"docs/**/*.md\"",
-    "test": "uv run --no-project --with pyyaml==6.0.3 python -B -m unittest discover -s .github/tests"
+    "test": "uv run --no-project --with pyyaml==6.0.3 python -B -m unittest discover -s .github/tests",
+    "verify:ipc": "bun scripts/verify-ipc-roundtrip.ts",
+    "verify:pi-lifecycle": "bun scripts/verify-pi-lifecycle.ts"
   },
   "trustedDependencies": [],
   "dependencies": {},
