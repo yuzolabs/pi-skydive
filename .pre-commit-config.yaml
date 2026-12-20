@@ -44,3 +44,76 @@ repos:
     hooks:
       - id: zizmor
         args: ['--persona', 'pedantic']
+
+  - repo: local
+    hooks:
+      - id: biome-check
+        name: biome check
+        entry: bunx --no-install biome check --no-errors-on-unmatched
+        language: system
+        files: '\.(ts|tsx|js|jsx|mjs|cjs|mts|cts|json|jsonc)$'
+        exclude: '^\.agents/skills/(agent-browser|skill-creator)/'
+        stages: [pre-commit, manual]
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --no-sync ruff check --force-exclude
+        language: system
+        files: '\.py$'
+        exclude: '^\.agents/skills/(agent-browser|skill-creator)/'
+        stages: [pre-commit, manual]
+      - id: ruff-format-check
+        name: ruff format check
+        entry: uv run --no-sync ruff format --check --force-exclude
+        language: system
+        files: '\.py$'
+        exclude: '^\.agents/skills/(agent-browser|skill-creator)/'
+        stages: [pre-commit, manual]
+      - id: cargo-fmt-check
+        name: cargo fmt check
+        entry: bun run check:rust:fmt
+        language: system
+        files: '^native/.*\.(rs|toml)$'
+        pass_filenames: false
+        stages: [pre-commit, manual]
+      - id: tsc-typecheck
+        name: tsc typecheck
+        entry: bunx --no-install tsc --noEmit
+        language: system
+        files: '^(src/.*\.(ts|tsx)|tsconfig\.json|package\.json|bun\.lock)$'
+        pass_filenames: false
+        stages: [pre-push, manual]
+      - id: ts-test
+        name: ts test
+        entry: bun test src
+        language: system
+        files: '^(src/.*\.(ts|tsx)|tsconfig\.json|package\.json|bun\.lock)$'
+        pass_filenames: false
+        stages: [pre-push, manual]
+      - id: python-guard-tests
+        name: python guard tests
+        entry: bun run test
+        language: system
+        files: '^(\.github/|\.pre-commit-config\.yaml|pyproject\.toml|uv\.lock|package\.json|biome\.json|tsconfig\.json|rust-toolchain\.toml|native/Cargo\.toml|native/deny\.toml)'
+        pass_filenames: false
+        stages: [pre-push, manual]
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: bun run check:rust:clippy
+        language: system
+        files: '^(native/|rust-toolchain\.toml)'
+        pass_filenames: false
+        stages: [pre-push, manual]
+      - id: cargo-test
+        name: cargo test
+        entry: bun run check:rust:test
+        language: system
+        files: '^(native/|rust-toolchain\.toml)'
+        pass_filenames: false
+        stages: [pre-push, manual]
+      - id: cargo-deny
+        name: cargo deny
+        entry: bun run check:rust:deny
+        language: system
+        files: '^(native/|rust-toolchain\.toml)'
+        pass_filenames: false
+        stages: [pre-push, manual]

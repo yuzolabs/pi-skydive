@@ -2,23 +2,40 @@
 
 import json
 import os
-from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 import yaml
-
 
 GITHUB_DIRECTORY = Path(__file__).resolve().parents[1]
 AUTO_MERGE_WORKFLOW = yaml.safe_load(
     (GITHUB_DIRECTORY / "workflows/dependabot-auto-merge.yml").read_text()
 )
-SECURITY_WORKFLOW = yaml.safe_load(
-    (GITHUB_DIRECTORY / "workflows/security-scan.yml").read_text()
-)
+SECURITY_WORKFLOW = yaml.safe_load((GITHUB_DIRECTORY / "workflows/security-scan.yml").read_text())
 AUTO_MERGE_JOB = AUTO_MERGE_WORKFLOW["jobs"]["dependabot-auto-merge"]
+
+
+def resolve_bash():
+    """Resolve bash, preferring Git for Windows bash over System32/WindowsApps stubs."""
+    if os.name != "nt":
+        return "bash"
+    git = shutil.which("git")
+    candidates = []
+    if git is not None:
+        candidates.append(Path(git).resolve().parents[1] / "bin/bash.exe")
+    candidates.append(Path(r"C:\Program Files\Git\bin\bash.exe"))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return "bash"
+
+
+BASH_EXECUTABLE = resolve_bash()
 
 
 def dependabot_commit_fixture(sha="event-head", author="dependabot[bot]", verified=True):
@@ -32,26 +49,28 @@ def dependabot_commit_fixture(sha="event-head", author="dependabot[bot]", verifi
 
 def required_ci_rule_fixture(context="dependency-update-ci", app_id=15368, strict=True):
     """Return an active branch rule binding required CI to the GitHub Actions App."""
-    return [{
-        "type": "required_status_checks",
-        "parameters": {
-            "strict_required_status_checks_policy": strict,
-            "required_status_checks": [{"context": context, "integration_id": app_id}],
-        },
-    }]
+    return [
+        {
+            "type": "required_status_checks",
+            "parameters": {
+                "strict_required_status_checks_policy": strict,
+                "required_status_checks": [{"context": context, "integration_id": app_id}],
+            },
+        }
+    ]
 
 
 class DependabotWorkflowTests(unittest.TestCase):
     def run_workflow_guard(self, step_index, *, commits=None, rules=None, api_failure=False):
         """Run the unchanged workflow shell with an isolated, fixture-only gh binary."""
         with tempfile.TemporaryDirectory() as directory:
-            gh = Path(directory) / "gh"
-            gh.write_text(
-                "#!/usr/bin/env python3\n"
+            gh_py = Path(directory) / "gh.py"
+            gh_py.write_text(
                 "import json, os, sys\n"
                 "args = sys.argv[1:]\n"
                 "if args[0] == 'api':\n"
-                "    if os.environ['API_FAILURE'] == '1': sys.exit(1)\n"
+                "    if os.environ['API_FAILURE'] == '1':\n"
+                "        sys.exit(1)\n"
                 "    key = 'COMMITS' if args[-1].endswith('/commits') else 'RULES'\n"
                 "    print(os.environ[key])\n"
                 "elif args[:2] == ['pr', 'merge']:\n"
@@ -59,11 +78,16 @@ class DependabotWorkflowTests(unittest.TestCase):
                 "else:\n"
                 "    sys.exit('Unexpected gh command: ' + repr(args))\n"
             )
+            gh = Path(directory) / "gh"
+            gh.write_text(
+                '#!/usr/bin/env bash\nexec "$PYTHON_EXECUTABLE" "$(dirname "$0")/gh.py" "$@"\n'
+            )
             gh.chmod(0o755)
             env = {
                 **os.environ,
                 "PATH": directory + os.pathsep + os.environ["PATH"],
-                "RUNNER_TEMP": directory,
+                "PYTHON_EXECUTABLE": sys.executable,
+                "RUNNER_TEMP": Path(directory).as_posix(),
                 "GH_TOKEN": "test-token-not-a-credential",
                 "GH_REPO": "owner/repo",
                 "PR_NUMBER": "42",
@@ -74,24 +98,34 @@ class DependabotWorkflowTests(unittest.TestCase):
                 "API_FAILURE": "1" if api_failure else "0",
             }
             return subprocess.run(
-                ["bash", "-c", AUTO_MERGE_JOB["steps"][step_index]["run"]],
-                env=env, capture_output=True, text=True, check=False,
+                [BASH_EXECUTABLE, "-c", AUTO_MERGE_JOB["steps"][step_index]["run"]],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
             )
 
     def test_every_commit_page_is_verified(self):
-        result = self.run_workflow_guard(0, commits=[
-            [dependabot_commit_fixture("first-head")], [dependabot_commit_fixture()],
-        ])
+        result = self.run_workflow_guard(
+            0,
+            commits=[
+                [dependabot_commit_fixture("first-head")],
+                [dependabot_commit_fixture()],
+            ],
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_empty_unsigned_foreign_and_stale_commits_are_rejected(self):
         cases = [
-            [], [[]],
+            [],
+            [[]],
             [[dependabot_commit_fixture(verified=False)]],
             [[dependabot_commit_fixture(author="contributor")]],
             [[dependabot_commit_fixture("newer-head")]],
-            [[dependabot_commit_fixture("first-head")],
-             [dependabot_commit_fixture(author="contributor")]],
+            [
+                [dependabot_commit_fixture("first-head")],
+                [dependabot_commit_fixture(author="contributor")],
+            ],
         ]
         for commits in cases:
             with self.subTest(commits=commits):
@@ -111,10 +145,20 @@ class DependabotWorkflowTests(unittest.TestCase):
         result = self.run_workflow_guard(2, rules=required_ci_rule_fixture())
         self.assertEqual(result.returncode, 0, result.stderr)
         merge_line = next(line for line in result.stdout.splitlines() if line.startswith("MERGE "))
-        self.assertEqual(json.loads(merge_line.removeprefix("MERGE ")), [
-            "pr", "merge", "42", "--repo", "owner/repo", "--auto", "--squash",
-            "--match-head-commit", "event-head",
-        ])
+        self.assertEqual(
+            json.loads(merge_line.removeprefix("MERGE ")),
+            [
+                "pr",
+                "merge",
+                "42",
+                "--repo",
+                "owner/repo",
+                "--auto",
+                "--squash",
+                "--match-head-commit",
+                "event-head",
+            ],
+        )
 
     def test_checked_in_ruleset_enforces_the_expected_gate_without_bypass(self):
         ruleset = json.loads((GITHUB_DIRECTORY / "rulesets/dependency-update-ci.json").read_text())
@@ -126,8 +170,10 @@ class DependabotWorkflowTests(unittest.TestCase):
 
     def test_missing_or_weakened_ci_rules_never_merge(self):
         for rules in [
-            [], required_ci_rule_fixture(context="unrelated-check"),
-            required_ci_rule_fixture(app_id=None), required_ci_rule_fixture(app_id=123),
+            [],
+            required_ci_rule_fixture(context="unrelated-check"),
+            required_ci_rule_fixture(app_id=None),
+            required_ci_rule_fixture(app_id=123),
             required_ci_rule_fixture(strict=False),
         ]:
             with self.subTest(rules=rules):
@@ -162,33 +208,50 @@ class DependabotWorkflowTests(unittest.TestCase):
         self.assertEqual(SECURITY_WORKFLOW["permissions"], {})
         gate = SECURITY_WORKFLOW["jobs"]["dependency-update-ci"]
         self.assertEqual(gate["if"], "always()")
-        self.assertEqual(set(gate["needs"]), {
-            "gitleaks", "semgrep", "zizmor", "dependency-validation", "lockfile",
-        })
+        self.assertEqual(
+            set(gate["needs"]),
+            {
+                "gitleaks",
+                "semgrep",
+                "zizmor",
+                "dependency-validation",
+                "lockfile",
+                "typescript",
+                "python",
+                "rust",
+            },
+        )
         for job in SECURITY_WORKFLOW["jobs"].values():
             self.assertNotIn("dependabot[bot]", job.get("if", ""))
             self.assertNotIn("write", job.get("permissions", {}).values())
 
     def test_ci_gate_rejects_failed_cancelled_and_skipped_checks(self):
         gate = SECURITY_WORKFLOW["jobs"]["dependency-update-ci"]
-        for outcome in ["success", "failure", "cancelled", "skipped"]:
-            with self.subTest(outcome=outcome):
-                results = {name: {"result": "success"} for name in gate["needs"]}
-                results["semgrep"]["result"] = outcome
-                result = subprocess.run(
-                    ["bash", "-c", gate["steps"][0]["run"]],
-                    env={**os.environ, "CHECK_RESULTS": json.dumps(results)},
-                    capture_output=True, text=True, check=False,
-                )
-                self.assertEqual(result.returncode == 0, outcome == "success")
+        for job_name in gate["needs"]:
+            for outcome in ["success", "failure", "cancelled", "skipped"]:
+                with self.subTest(job=job_name, outcome=outcome):
+                    results = {name: {"result": "success"} for name in gate["needs"]}
+                    results[job_name]["result"] = outcome
+                    result = subprocess.run(
+                        [BASH_EXECUTABLE, "-c", gate["steps"][0]["run"]],
+                        env={**os.environ, "CHECK_RESULTS": json.dumps(results)},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode == 0, outcome == "success")
 
     def test_major_updates_are_not_ignored(self):
         dependabot = yaml.safe_load((GITHUB_DIRECTORY / "dependabot.yml").read_text())
-        self.assertEqual({entry["package-ecosystem"] for entry in dependabot["updates"]}, {
-            "bun", "uv", "github-actions", "pre-commit",
-        })
+        self.assertEqual(
+            {entry["package-ecosystem"] for entry in dependabot["updates"]},
+            {"bun", "uv", "cargo", "github-actions", "pre-commit"},
+        )
         for entry in dependabot["updates"]:
             self.assertNotIn("ignore", entry)
+            self.assertEqual(entry["cooldown"]["default-days"], 7)
+            if entry["package-ecosystem"] == "cargo":
+                self.assertEqual(entry["directory"], "/native")
 
 
 if __name__ == "__main__":

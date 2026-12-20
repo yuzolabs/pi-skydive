@@ -1,11 +1,10 @@
 """Check offline that .github/workflows/actions.lock covers every workflow action."""
 
-from pathlib import Path
 import re
 import unittest
+from pathlib import Path
 
 import yaml
-
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_DIRECTORY = REPOSITORY_ROOT / ".github/workflows"
