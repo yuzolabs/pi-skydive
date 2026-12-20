@@ -1,0 +1,15 @@
+{
+  "name": "pi-skydive-voice-piper-plus",
+  "version": "0.1.0",
+  "description": "Pinned Piper Plus css10 multilingual model and Open JTalk dictionary manifest for pi-skydive",
+  "private": true,
+  "type": "module",
+  "files": [
+    "manifest.json",
+    "NOTICE.md",
+    "config.json",
+    "MODEL_CARD.md",
+    "LICENSE_ATTRIBUTIONS.md"
+  ],
+  "license": "MIT"
+}
