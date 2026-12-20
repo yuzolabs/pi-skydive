@@ -209,6 +209,10 @@ export class IpcSession {
         this.handleHelloAck(message);
         return;
       case "stop":
+        if (message.session_id !== this.options.sessionId) {
+          this.protocolErrors.push(`stop session mismatch: ${message.session_id}`);
+          return;
+        }
         this.applyStop(message.reason, message.interrupt_generation);
         return;
       case "response":
@@ -280,7 +284,7 @@ export class IpcSession {
       return;
     }
     this.interruptGeneration = interruptGeneration;
-    this.permissionGeneration = 0;
+    this.permissionGeneration += 1;
     this.stopState = { reason, interruptGeneration };
     this.sessionState = "stopped";
     this.rejectAllPending(new IpcError("stopped", `session stopped: ${reason}`));

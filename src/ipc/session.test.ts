@@ -156,6 +156,34 @@ describe("IpcSession stop handling", () => {
     });
   });
 
+  test("ignores a stop event from another session", async () => {
+    const peer = createPeer();
+    const session = createSession(peer);
+    await session.connect();
+    peer.respond({
+      type: "stop",
+      reason: "speech_started",
+      session_id: "other-session",
+      interrupt_generation: 1,
+    });
+    expect(session.state).toBe("ready");
+    expect(session.collectedProtocolErrors).toContain("stop session mismatch: other-session");
+  });
+
+  test("a stop event advances the permission generation", async () => {
+    const peer = createPeer();
+    const session = createSession(peer);
+    await session.connect();
+    const before = session.currentPermissionGeneration;
+    peer.respond({
+      type: "stop",
+      reason: "emergency_stop",
+      session_id: "session-1",
+      interrupt_generation: 1,
+    });
+    expect(session.currentPermissionGeneration).toBe(before + 1);
+  });
+
   test("ignores a stale stop generation", async () => {
     const peer = createPeer();
     const session = createSession(peer);

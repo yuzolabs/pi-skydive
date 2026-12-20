@@ -17,8 +17,11 @@ pub struct Outgoing {
 pub struct NativeSession {
     session_id: Option<String>,
     interrupt_generation: i64,
+    last_permission_generation: i64,
+    last_target_id: Option<String>,
     last_target_version: Option<i64>,
-    last_observation_id: Option<String>,
+    current_observation_id: Option<String>,
+    superseded_observations: HashSet<String>,
     seen_commands: HashSet<String>,
     stopped: bool,
 }
@@ -34,8 +37,11 @@ impl NativeSession {
         Self {
             session_id: None,
             interrupt_generation: 0,
+            last_permission_generation: 0,
+            last_target_id: None,
             last_target_version: None,
-            last_observation_id: None,
+            current_observation_id: None,
+            superseded_observations: HashSet::new(),
             seen_commands: HashSet::new(),
             stopped: false,
         }
@@ -134,6 +140,20 @@ impl NativeSession {
                 "interrupt_generation is older than the current generation",
             )];
         }
+        let Some(target_id) = string_field(object, "target_id") else {
+            return vec![self.error_response(
+                &command_id,
+                "invalid_message",
+                "target_id is required",
+            )];
+        };
+        if target_id.is_empty() {
+            return vec![self.error_response(
+                &command_id,
+                "invalid_message",
+                "target_id must not be empty",
+            )];
+        }
         let Some(target_version) = integer_field(object, "target_version") else {
             return vec![self.error_response(
                 &command_id,
@@ -141,6 +161,13 @@ impl NativeSession {
                 "target_version is required",
             )];
         };
+        if target_version < 0 {
+            return vec![self.error_response(
+                &command_id,
+                "invalid_message",
+                "target_version must not be negative",
+            )];
+        }
         let Some(observation_id) = string_field(object, "observation_id") else {
             return vec![self.error_response(
                 &command_id,
@@ -148,26 +175,67 @@ impl NativeSession {
                 "observation_id is required",
             )];
         };
-        if let Some(last_target_version) = self.last_target_version {
-            if target_version < last_target_version {
-                return vec![self.error_response(
-                    &command_id,
-                    "stale_target",
-                    "target_version is older than the current target",
-                )];
-            }
-            if target_version == last_target_version
-                && self.last_observation_id.as_deref() != Some(observation_id)
-            {
-                return vec![self.error_response(
-                    &command_id,
-                    "stale_observation",
-                    "observation_id does not match the current observation",
-                )];
+        if observation_id.is_empty() {
+            return vec![self.error_response(
+                &command_id,
+                "invalid_message",
+                "observation_id must not be empty",
+            )];
+        }
+        let Some(permission_generation) = integer_field(object, "permission_generation") else {
+            return vec![self.error_response(
+                &command_id,
+                "invalid_message",
+                "permission_generation is required",
+            )];
+        };
+        if permission_generation < self.last_permission_generation {
+            return vec![self.error_response(
+                &command_id,
+                "stale_permission_generation",
+                "permission_generation is older than the current approval generation",
+            )];
+        }
+        self.last_permission_generation = permission_generation;
+
+        if self.last_target_id.as_deref() != Some(target_id) {
+            self.superseded_observations.clear();
+            self.current_observation_id = None;
+            self.last_target_id = Some(target_id.to_string());
+            self.last_target_version = Some(target_version);
+        } else {
+            if let Some(last_target_version) = self.last_target_version {
+                if target_version < last_target_version {
+                    return vec![self.error_response(
+                        &command_id,
+                        "stale_target",
+                        "target_version is older than the current target",
+                    )];
+                }
+                if target_version > last_target_version {
+                    if let Some(previous_observation) = self.current_observation_id.take() {
+                        self.superseded_observations.insert(previous_observation);
+                    }
+                    self.last_target_version = Some(target_version);
+                }
+            } else {
+                self.last_target_version = Some(target_version);
             }
         }
-        self.last_target_version = Some(target_version);
-        self.last_observation_id = Some(observation_id.to_string());
+
+        if self.superseded_observations.contains(observation_id) {
+            return vec![self.error_response(
+                &command_id,
+                "stale_observation",
+                "observation_id was superseded by a newer observation",
+            )];
+        }
+        if self.current_observation_id.as_deref() != Some(observation_id) {
+            if let Some(previous_observation) = self.current_observation_id.take() {
+                self.superseded_observations.insert(previous_observation);
+            }
+            self.current_observation_id = Some(observation_id.to_string());
+        }
 
         let Some(kind) = string_field(object, "kind") else {
             return vec![self.error_response(&command_id, "invalid_message", "kind is required")];
@@ -296,6 +364,22 @@ mod tests {
             .to_string()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn command_with(
+        command_id: &str,
+        session_id: &str,
+        target_id: &str,
+        interrupt_generation: i64,
+        permission_generation: i64,
+        target_version: i64,
+        observation_id: &str,
+        kind: &str,
+    ) -> String {
+        format!(
+            r#"{{"type":"command","command_id":"{command_id}","session_id":"{session_id}","target_id":"{target_id}","target_version":{target_version},"observation_id":"{observation_id}","permission_generation":{permission_generation},"interrupt_generation":{interrupt_generation},"kind":"{kind}"}}"#
+        )
+    }
+
     fn command(
         command_id: &str,
         session_id: &str,
@@ -304,8 +388,15 @@ mod tests {
         observation_id: &str,
         kind: &str,
     ) -> String {
-        format!(
-            r#"{{"type":"command","command_id":"{command_id}","session_id":"{session_id}","target_id":"t1","target_version":{target_version},"observation_id":"{observation_id}","permission_generation":0,"interrupt_generation":{interrupt_generation},"kind":"{kind}"}}"#
+        command_with(
+            command_id,
+            session_id,
+            "t1",
+            interrupt_generation,
+            0,
+            target_version,
+            observation_id,
+            kind,
         )
     }
 
@@ -368,16 +459,56 @@ mod tests {
             string_field(&parse_line(&stale_target[0].line), "error_code"),
             Some("stale_target")
         );
-        let stale_observation = session.handle_line(&command("c4", "s1", 0, 1, "o2", "ping"));
+        let reobserved = session.handle_line(&command("c4", "s1", 0, 1, "o2", "ping"));
         assert_eq!(
-            string_field(&parse_line(&stale_observation[0].line), "error_code"),
+            string_field(&parse_line(&reobserved[0].line), "status"),
+            Some("ok")
+        );
+        let old_observation = session.handle_line(&command("c4c", "s1", 0, 1, "o1", "ping"));
+        assert_eq!(
+            string_field(&parse_line(&old_observation[0].line), "error_code"),
             Some("stale_observation")
         );
-        let _ = session.handle_line(&command("c5", "s1", 0, 1, "o1", "mock_stop"));
-        let stopped = session.handle_line(&command("c6", "s1", 0, 1, "o1", "ping"));
+        let _ = session.handle_line(&command("c5", "s1", 0, 1, "o2", "mock_stop"));
+        let stopped = session.handle_line(&command("c6", "s1", 0, 1, "o2", "ping"));
         assert_eq!(
             string_field(&parse_line(&stopped[0].line), "error_code"),
             Some("stopped")
+        );
+    }
+
+    #[test]
+    fn validates_target_id_and_permission_generation() {
+        let mut session = NativeSession::new();
+        session.handle_line(&hello());
+        let missing_target =
+            session.handle_line(&command_with("c1", "s1", "", 0, 0, 1, "o1", "ping"));
+        assert_eq!(
+            string_field(&parse_line(&missing_target[0].line), "error_code"),
+            Some("invalid_message")
+        );
+        let approved = session.handle_line(&command_with("c2", "s1", "t1", 0, 2, 1, "o1", "ping"));
+        assert_eq!(
+            string_field(&parse_line(&approved[0].line), "status"),
+            Some("ok")
+        );
+        let stale_permission =
+            session.handle_line(&command_with("c3", "s1", "t1", 0, 1, 1, "o1", "ping"));
+        assert_eq!(
+            string_field(&parse_line(&stale_permission[0].line), "error_code"),
+            Some("stale_permission_generation")
+        );
+        let new_target =
+            session.handle_line(&command_with("c4", "s1", "t2", 0, 2, 0, "o3", "ping"));
+        assert_eq!(
+            string_field(&parse_line(&new_target[0].line), "status"),
+            Some("ok")
+        );
+        let switched_target =
+            session.handle_line(&command_with("c5", "s1", "t1", 0, 2, 1, "o1", "ping"));
+        assert_eq!(
+            string_field(&parse_line(&switched_target[0].line), "status"),
+            Some("ok")
         );
     }
 
