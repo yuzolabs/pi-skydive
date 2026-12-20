@@ -11,7 +11,7 @@ workflows:
         - 'github/gh-actions-lock@verify/v0.5.1'
         - 'gitleaks/gitleaks-action@v3.0.0'
         - 'oven-sh/setup-bun@v2.2.0'
-        - 'taiki-e/install-action@v2.90.19'
+        - 'taiki-e/install-action@v2.91.1'
         - 'zizmorcore/zizmor-action@v0.9.2'
 dependencies:
     'actions/checkout@v7.0.1':
@@ -49,9 +49,9 @@ dependencies:
         commit: 'sha1-0c5077e51419868618aeaa5fe8019c62421857d6'
         owner_id: 108928776
         repo_id: 512644635
-    'taiki-e/install-action@v2.90.19':
-        ref: 'v2.90.19'
-        commit: 'sha1-b1bff72f9b577aab3eca17ec2d85fb5926c2c457'
+    'taiki-e/install-action@v2.91.1':
+        ref: 'v2.91.1'
+        commit: 'sha1-062d82859d20a0f57c83c675991076a8024f2d02'
         owner_id: 43724913
         repo_id: 442947557
     'zizmorcore/zizmor-action@v0.9.2':
