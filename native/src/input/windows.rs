@@ -168,7 +168,7 @@ pub fn take_stop_reason() -> Option<&'static str> {
 }
 
 pub fn stop_requested() -> bool {
-    if super::emergency_stop_requested() {
+    if super::emergency_stop_requested() || super::interrupt_requested() {
         return true;
     }
     match monitor().lock() {

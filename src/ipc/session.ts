@@ -3,6 +3,7 @@ import {
   type CommandParams,
   type CommandResponse,
   type HelloAckMessage,
+  type InterruptData,
   type ListWindowsData,
   type ObservationData,
   PROTOCOL_VERSION,
@@ -29,6 +30,8 @@ export type IpcErrorCode =
   | "native_error"
   | "invalid_response"
   | "operation_denied"
+  | "interrupted"
+  | "paused"
   | "not_ready";
 
 export class IpcError extends Error {
@@ -57,10 +60,18 @@ export interface CommandInput {
 export type CommandResult =
   | { commandId: string; status: "ok"; kind: "list_windows"; data: ListWindowsData }
   | { commandId: string; status: "ok"; kind: "observe"; data: ObservationData }
+  | { commandId: string; status: "ok"; kind: "interrupt"; data: InterruptData }
   | {
       commandId: string;
       status: "ok";
-      kind: "ping" | "show_hud" | "clear_hud" | "desktop_act" | "emergency_stop" | "shutdown";
+      kind:
+        | "ping"
+        | "show_hud"
+        | "clear_hud"
+        | "desktop_act"
+        | "emergency_stop"
+        | "resume"
+        | "shutdown";
     };
 
 export interface IpcSessionOptions {
@@ -164,6 +175,12 @@ export class IpcSession {
   advancePermissionGeneration(): number {
     this.permissionGeneration += 1;
     return this.permissionGeneration;
+  }
+
+  adoptInterruptGeneration(generation: number): void {
+    if (generation > this.interruptGeneration) {
+      this.interruptGeneration = generation;
+    }
   }
 
   sendCommand(input: CommandInput): Promise<CommandResult> {
@@ -305,6 +322,14 @@ export class IpcSession {
             commandId: message.command_id,
             status: "ok",
             kind: "observe",
+            data: value.data,
+          });
+          return;
+        case "interrupt":
+          pending.resolve({
+            commandId: message.command_id,
+            status: "ok",
+            kind: "interrupt",
             data: value.data,
           });
           return;

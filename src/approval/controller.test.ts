@@ -522,6 +522,52 @@ describe("ApprovalController past image resend", () => {
   });
 });
 
+describe("ApprovalController interruption invalidation", () => {
+  test("invalidatePending clears operation grants without stopping the session", () => {
+    const controller = startedController();
+    controller.setMode("full", "user_key");
+    const operation = request("delete");
+    const grant = controller.approveOperation(operation, "user_key");
+    expect(grant.kind).toBe("granted");
+    if (grant.kind !== "granted") {
+      return;
+    }
+    const before = controller.currentGeneration;
+    controller.invalidatePending();
+    expect(controller.currentGeneration).toBeGreaterThan(before);
+    expect(controller.currentMode).toBe("full");
+    expect(controller.snapshot().stopped).toBe(false);
+    expect(controller.authorizeOperation(operation, grant.grant)).toBe(false);
+  });
+
+  test("rejects an operation approval confirmed after an interruption", () => {
+    const controller = startedController();
+    const operation = request("delete");
+    const pendingGeneration = controller.currentGeneration;
+    controller.invalidatePending();
+    expect(controller.approveOperation(operation, "user_key", pendingGeneration)).toEqual({
+      kind: "rejected",
+      reason: "approval_invalidated",
+    });
+  });
+
+  test("rejects a send permission confirmed after an interruption", () => {
+    const controller = startedController();
+    const target = windowTarget({ targetId: "window:10" });
+    const pendingGeneration = controller.currentGeneration;
+    controller.invalidatePending();
+    expect(
+      controller.grantSendPermission({
+        source: "user_key",
+        destination,
+        target,
+        expectedGeneration: pendingGeneration,
+      }),
+    ).toEqual({ kind: "rejected", reason: "approval_invalidated" });
+    expect(controller.snapshot().sendPermission).toBeNull();
+  });
+});
+
 describe("ApprovalController performance", () => {
   test("keeps the median operation decision under 10 ms", () => {
     const controller = startedController();

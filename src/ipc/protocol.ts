@@ -2,7 +2,7 @@ import type { Static } from "typebox";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 const Id = Type.String({ minLength: 1 });
 const Generation = Type.Integer({ minimum: 0 });
@@ -39,6 +39,8 @@ export const CommandKindSchema = Type.Union([
   Type.Literal("clear_hud"),
   Type.Literal("desktop_act"),
   Type.Literal("emergency_stop"),
+  Type.Literal("interrupt"),
+  Type.Literal("resume"),
   Type.Literal("shutdown"),
 ]);
 export type CommandKind = Static<typeof CommandKindSchema>;
@@ -210,10 +212,25 @@ export function parseObservationData(value: unknown): ParseResult<ObservationDat
   return { ok: true, value };
 }
 
+export const InterruptDataSchema = Type.Object({
+  interrupt_generation: Generation,
+});
+export type InterruptData = Static<typeof InterruptDataSchema>;
+
 export type CommandDataResult =
   | { kind: "list_windows"; data: ListWindowsData }
   | { kind: "observe"; data: ObservationData }
-  | { kind: "ping" | "show_hud" | "clear_hud" | "desktop_act" | "emergency_stop" | "shutdown" };
+  | { kind: "interrupt"; data: InterruptData }
+  | {
+      kind:
+        | "ping"
+        | "show_hud"
+        | "clear_hud"
+        | "desktop_act"
+        | "emergency_stop"
+        | "resume"
+        | "shutdown";
+    };
 
 export function parseCommandData(
   kind: CommandKind,
@@ -228,11 +245,18 @@ export function parseCommandData(
       const parsed = parseObservationData(value);
       return parsed.ok ? { ok: true, value: { kind, data: parsed.value } } : parsed;
     }
+    case "interrupt": {
+      if (!Value.Check(InterruptDataSchema, value)) {
+        return { ok: false, error: "response data does not match the interrupt schema" };
+      }
+      return { ok: true, value: { kind, data: value } };
+    }
     case "ping":
     case "show_hud":
     case "clear_hud":
     case "desktop_act":
     case "emergency_stop":
+    case "resume":
     case "shutdown":
       return { ok: true, value: { kind } };
     default: {

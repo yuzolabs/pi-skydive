@@ -42,6 +42,20 @@ pub fn take_emergency_stop() -> bool {
     EMERGENCY_STOP.swap(false, Ordering::SeqCst)
 }
 
+static INTERRUPT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn request_interrupt() {
+    INTERRUPT_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+pub fn interrupt_requested() -> bool {
+    INTERRUPT_REQUESTED.load(Ordering::SeqCst)
+}
+
+pub fn take_interrupt() -> bool {
+    INTERRUPT_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
 const MAX_TEXT_CHARS: usize = 10_000;
 const MAX_KEY_COUNT: usize = 16;
 const MAX_SCROLL_AMOUNT: i32 = 1_000;

@@ -37,7 +37,7 @@ export class OperationGate {
   private readonly verifySendPermission: ((request: OperationRequest) => boolean) | undefined;
   private readonly seenOperationIds = new Set<string>();
   private readonly queue: QueuedOperation[] = [];
-  private readonly stopUnsubscribe: () => void;
+  private readonly stopUnsubscribes: Array<() => void>;
   private running = false;
   private activeExecution: Promise<void> | null = null;
 
@@ -46,10 +46,17 @@ export class OperationGate {
     this.stop = options.stop ?? new StopController();
     this.context = options.context;
     this.verifySendPermission = options.verifySendPermission;
-    this.stopUnsubscribe = this.stop.onStop(() => {
-      this.approvals.stop();
-      this.discardPending("stopped");
-    });
+    this.stopUnsubscribes = [
+      this.stop.onAbort(() => {
+        this.discardPending(this.stop.isInterrupted ? "interrupted" : "stopped");
+      }),
+      this.stop.onInterrupt(() => {
+        this.approvals.invalidatePending();
+      }),
+      this.stop.onStop(() => {
+        this.approvals.stop();
+      }),
+    ];
   }
 
   get pendingCount(): number {
@@ -58,6 +65,14 @@ export class OperationGate {
 
   get isStopped(): boolean {
     return this.stop.isStopped || this.approvals.snapshot().stopped;
+  }
+
+  get isInterrupted(): boolean {
+    return this.stop.isInterrupted;
+  }
+
+  get isAborted(): boolean {
+    return this.isStopped || this.stop.isInterrupted;
   }
 
   get interruptGeneration(): number {
@@ -82,7 +97,9 @@ export class OperationGate {
 
   dispose(): void {
     this.discardPending("stopped");
-    this.stopUnsubscribe();
+    for (const unsubscribe of this.stopUnsubscribes) {
+      unsubscribe();
+    }
   }
 
   submit<TAction, TResult>(
@@ -95,6 +112,9 @@ export class OperationGate {
     this.seenOperationIds.add(command.operationId);
     if (this.isStopped) {
       return Promise.resolve({ kind: "blocked", reason: "stopped" });
+    }
+    if (this.stop.isInterrupted) {
+      return Promise.resolve({ kind: "blocked", reason: "interrupted" });
     }
     return new Promise<OperationResult<TResult>>((resolve) => {
       this.queue.push({
@@ -119,6 +139,10 @@ export class OperationGate {
         }
         if (this.isStopped) {
           item.resolve({ kind: "blocked", reason: "stopped" });
+          continue;
+        }
+        if (this.stop.isInterrupted) {
+          item.resolve({ kind: "blocked", reason: "interrupted" });
           continue;
         }
         const result = await this.runOne(item.command, item.backend);
@@ -221,7 +245,7 @@ export class OperationGate {
             message: "stop requested after dispatch",
           };
         }
-        return { kind: "blocked", reason: "stopped" };
+        return { kind: "blocked", reason: this.stop.isInterrupted ? "interrupted" : "stopped" };
       }
       if (error instanceof OperationOutcomeUnknownError) {
         return { kind: "unknown", reason: "result_unknown", message: error.message };
@@ -240,6 +264,9 @@ export class OperationGate {
     const context = this.context(command);
     if (this.stop.isStopped || context.stopped || this.approvals.snapshot().stopped) {
       return { kind: "blocked", reason: "stopped" };
+    }
+    if (this.stop.isInterrupted || context.interrupted === true) {
+      return { kind: "blocked", reason: "interrupted" };
     }
     if (context.sessionId === null) {
       return { kind: "blocked", reason: "no_active_session" };

@@ -148,10 +148,17 @@ export class BrowserOperations {
     }
   }
 
-  private async runBrowserRead<T>(execute: () => Promise<ReadResult<T>>): Promise<T> {
+  private ensureNotAborted(): void {
     if (this.context.stopController.isStopped || this.context.approvals.snapshot().stopped) {
       throw new IpcError("stopped", "operations are stopped; run /skydive start to resume");
     }
+    if (this.context.stopController.isInterrupted) {
+      throw new IpcError("interrupted", "operations are interrupted; wait for the user to resume");
+    }
+  }
+
+  private async runBrowserRead<T>(execute: () => Promise<ReadResult<T>>): Promise<T> {
+    this.ensureNotAborted();
     const result = await execute();
     if (result.kind !== "ok") {
       throw browserBlockedError(result.reason, result.message);
@@ -160,9 +167,7 @@ export class BrowserOperations {
   }
 
   private async ensureBrowserSession(): Promise<BrowserSession> {
-    if (this.context.stopController.isStopped || this.context.approvals.snapshot().stopped) {
-      throw new IpcError("stopped", "operations are stopped; run /skydive start to resume");
-    }
+    this.ensureNotAborted();
     const existing = this.browserSession;
     if (existing !== null && existing.currentState === "running") {
       return existing;
