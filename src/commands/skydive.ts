@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type Static, type TSchema, Type } from "typebox";
 import { stripDisallowedImages } from "../approval/context";
@@ -12,12 +14,36 @@ import {
 } from "../approval/prompt";
 import type {
   ApprovalMode,
+  OperationGrant,
   OperationRequest,
   SendDestination,
   TargetDescriptor,
 } from "../approval/types";
+import { PlaywrightBrowserDriver } from "../browser/playwright-driver";
+import { BrowserSession } from "../browser/session";
+import { siteForUrl } from "../browser/targets";
+import type {
+  BrowserAuthorizationDecision,
+  BrowserAuthorizationRequest,
+  BrowserOutcome,
+  DomNode,
+  DownloadRecord,
+  FormField,
+  PageSnapshot,
+  TabInfo,
+} from "../browser/types";
+import {
+  DesktopInputBackend,
+  type DesktopInputTransport,
+  IpcDesktopInputTransport,
+} from "../desktop/input";
+import type { DesktopAction } from "../desktop/types";
 import type { ListWindowsData, ObservationData, UiElement } from "../ipc/protocol";
 import { IpcError, IpcSession } from "../ipc/session";
+import { executionContextFromSession, operationExpectationFromSession } from "../operation/context";
+import { OperationGate } from "../operation/gate";
+import { StopController, type StopReason } from "../operation/stop";
+import type { OperationResult } from "../operation/types";
 import {
   type NativeProcess,
   resolveNativeBinaryInfo,
@@ -55,6 +81,74 @@ export interface ShowHudOptions {
   label?: string;
 }
 
+export type BrowserTabsInput =
+  | { readonly action: "list" }
+  | { readonly action: "open"; readonly url: string }
+  | { readonly action: "close"; readonly tabId: string }
+  | { readonly action: "activate"; readonly tabId: string };
+
+export type BrowserObserveInput =
+  | { readonly action: "snapshot"; readonly tabId: string }
+  | { readonly action: "list_fields"; readonly tabId: string }
+  | { readonly action: "list_downloads" };
+
+export type BrowserActInput =
+  | { readonly action: "navigate"; readonly tabId: string; readonly url: string }
+  | {
+      readonly action: "click";
+      readonly tabId: string;
+      readonly nodeId: string;
+      readonly sceneRevision: number;
+      readonly button?: "left" | "right" | "middle";
+      readonly count?: 1 | 2 | 3;
+      readonly important?: boolean;
+    }
+  | {
+      readonly action: "fill";
+      readonly tabId: string;
+      readonly fieldId: string;
+      readonly value: string;
+      readonly sceneRevision?: number;
+    }
+  | {
+      readonly action: "check";
+      readonly tabId: string;
+      readonly fieldId: string;
+      readonly checked: boolean;
+      readonly sceneRevision?: number;
+    }
+  | {
+      readonly action: "select";
+      readonly tabId: string;
+      readonly fieldId: string;
+      readonly value: string;
+      readonly sceneRevision?: number;
+    }
+  | {
+      readonly action: "upload";
+      readonly tabId: string;
+      readonly fieldId: string;
+      readonly filePath: string;
+      readonly sceneRevision?: number;
+    }
+  | { readonly action: "cancel_download"; readonly downloadId: string };
+
+export type BrowserTabsResult = {
+  readonly tabs?: readonly TabInfo[];
+  readonly tab?: TabInfo;
+};
+
+export type BrowserObserveResult =
+  | { readonly kind: "snapshot"; readonly snapshot: PageSnapshot; readonly tab: TabInfo }
+  | { readonly kind: "list_fields"; readonly fields: readonly FormField[]; readonly tab: TabInfo }
+  | { readonly kind: "list_downloads"; readonly downloads: readonly DownloadRecord[] };
+
+export interface SkydiveRuntimeOptions {
+  readonly browserFactory?: () => BrowserSession;
+  readonly desktopTransport?: DesktopInputTransport;
+  readonly browserProfileBaseDir?: string;
+}
+
 export interface DesktopToolRuntime {
   listWindows(): Promise<ListWindowsData>;
   observeWindow(hwnd: number, options?: ObserveOptions): Promise<ObservationData>;
@@ -62,11 +156,48 @@ export interface DesktopToolRuntime {
   clearHud(): Promise<void>;
 }
 
+export interface SkydiveToolRuntime extends DesktopToolRuntime {
+  act(action: DesktopAction): Promise<void>;
+  browserTabs(input: BrowserTabsInput): Promise<BrowserTabsResult>;
+  browserObserve(input: BrowserObserveInput): Promise<BrowserObserveResult>;
+  browserAct(input: BrowserActInput): Promise<void>;
+  stopOperations(): Promise<void>;
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof IpcError) {
     return `${error.code}: ${error.message}`;
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+function browserBlockedError(reason: string, message?: string): IpcError {
+  return new IpcError(
+    "operation_denied",
+    message === undefined ? `browser blocked: ${reason}` : `browser blocked: ${reason}: ${message}`,
+  );
+}
+
+function normalizeStopReason(reason: string): StopReason {
+  switch (reason) {
+    case "speech_started":
+    case "physical_takeover":
+    case "emergency_stop":
+    case "transport_closed":
+    case "user_stop":
+      return reason;
+    default:
+      return "emergency_stop";
+  }
+}
+
+function tabTargetDescriptor(tab: TabInfo): TargetDescriptor {
+  return {
+    kind: "tab",
+    targetId: tab.tabId,
+    site: siteForUrl(tab.url),
+    openedByTask: tab.openedByTask,
+  };
 }
 
 function parseTargetHwnd(targetId: string): number | undefined {
@@ -130,7 +261,7 @@ interface ToolTextResult {
   isError?: boolean;
 }
 
-export class SkydiveRuntime implements DesktopToolRuntime {
+export class SkydiveRuntime implements SkydiveToolRuntime {
   private session: IpcSession | null = null;
   private nativeProcess: NativeProcess | null = null;
   private nativeVersion: string | null = null;
@@ -141,9 +272,35 @@ export class SkydiveRuntime implements DesktopToolRuntime {
   private destination: SendDestination | null = null;
   private approvalPrompt: ApprovalPromptUi | null = null;
   private piSessionId: string | null = null;
+  private readonly stopController = new StopController();
+  private readonly gate: OperationGate;
+  private readonly desktopTransport: DesktopInputTransport;
+  private readonly desktopBackend: DesktopInputBackend;
+  private browserSession: BrowserSession | null = null;
+  private browserStarting: Promise<BrowserSession> | null = null;
   readonly approvals = new ApprovalController();
 
-  constructor(private notify: Notify = () => {}) {}
+  constructor(
+    private notify: Notify = () => {},
+    private readonly runtimeOptions: SkydiveRuntimeOptions = {},
+  ) {
+    this.gate = new OperationGate({
+      approvals: this.approvals,
+      stop: this.stopController,
+      context: () => executionContextFromSession(this.session, this.stopController),
+    });
+    this.desktopTransport =
+      runtimeOptions.desktopTransport ??
+      new IpcDesktopInputTransport(
+        () => this.session,
+        () => this.ensureSession(),
+      );
+    this.desktopBackend = new DesktopInputBackend(this.desktopTransport, () => this.gate.isStopped);
+    this.stopController.onStop((reason) => {
+      void this.desktopTransport.emergencyStop(reason);
+      void this.browserSession?.stop();
+    });
+  }
 
   setNotify(notify: Notify): void {
     this.notify = notify;
@@ -182,10 +339,10 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     const session = new IpcSession(native.transport, {
       sessionId: this.sessionId,
       extensionVersion: EXTENSION_VERSION,
-      onStop: () => {
+      onStop: (state) => {
         this.lastObservation = null;
         this.targetVersions.clear();
-        this.approvals.stop();
+        this.stopController.stop(normalizeStopReason(state.reason));
         void this.releaseNativeProcess();
       },
     });
@@ -461,10 +618,14 @@ export class SkydiveRuntime implements DesktopToolRuntime {
 
   private beginApprovalSession(): void {
     const sessionId = this.piSessionId ?? this.sessionId ?? randomUUID();
+    this.stopController.reset();
     this.approvals.beginSession({ sessionId });
   }
 
   private ensureApprovalSession(): void {
+    if (this.stopController.isStopped) {
+      return;
+    }
     const snapshot = this.approvals.snapshot();
     if (snapshot.sessionId === null || snapshot.stopped) {
       this.beginApprovalSession();
@@ -472,6 +633,9 @@ export class SkydiveRuntime implements DesktopToolRuntime {
   }
 
   private async ensureSession(): Promise<IpcSession> {
+    if (this.stopController.isStopped) {
+      throw new IpcError("stopped", "operations are stopped; run /skydive start to resume");
+    }
     const current = this.session;
     if (current !== null && current.state === "ready") {
       return current;
@@ -569,6 +733,340 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     }
   }
 
+  async act(action: DesktopAction): Promise<void> {
+    const observation = this.lastObservation;
+    if (observation === null) {
+      throw new IpcError("stale_observation", "no current observation; observe a window first");
+    }
+    const session = await this.ensureSession();
+    const target = session.currentTarget;
+    if (
+      target.targetId !== observation.target_id ||
+      target.observationId !== observation.observation_id
+    ) {
+      throw new IpcError(
+        "stale_observation",
+        "the current observation is no longer the session target",
+      );
+    }
+    const expectation = operationExpectationFromSession(session, this.stopController);
+    if (expectation === null) {
+      throw new IpcError("not_ready", "Skydive native helper is not ready");
+    }
+    const request = this.desktopOperationRequest(action, observation);
+    const resolved = await this.resolveOperationGrant(request);
+    if (resolved.kind === "deny") {
+      throw new IpcError("operation_denied", resolved.reason);
+    }
+    const result = await this.gate.submit(
+      {
+        operationId: randomUUID(),
+        request,
+        expectation,
+        action,
+        ...(resolved.grant === undefined ? {} : { grant: resolved.grant }),
+      },
+      this.desktopBackend,
+    );
+    this.throwOnOperationResult(result);
+  }
+
+  async browserTabs(input: BrowserTabsInput): Promise<BrowserTabsResult> {
+    const session = await this.ensureBrowserSession();
+    switch (input.action) {
+      case "list": {
+        const result = await session.listTabs();
+        if (result.kind !== "ok") {
+          throw browserBlockedError(result.reason, result.message);
+        }
+        return { tabs: result.value };
+      }
+      case "open": {
+        const result = await session.openTab(input.url);
+        if (result.kind !== "ok") {
+          throw browserBlockedError(result.reason, result.message);
+        }
+        return { tab: result.value };
+      }
+      case "close": {
+        const result = await session.closeTab(input.tabId);
+        if (result.kind !== "ok") {
+          throw browserBlockedError(result.reason, result.message);
+        }
+        return {};
+      }
+      case "activate": {
+        const result = await session.activateTab(input.tabId);
+        if (result.kind !== "ok") {
+          throw browserBlockedError(result.reason, result.message);
+        }
+        return {};
+      }
+    }
+  }
+
+  async browserObserve(input: BrowserObserveInput): Promise<BrowserObserveResult> {
+    const session = await this.ensureBrowserSession();
+    if (input.action === "list_downloads") {
+      const listed = await session.listDownloads();
+      if (listed.kind !== "ok") {
+        throw browserBlockedError(listed.reason, listed.message);
+      }
+      return { kind: "list_downloads", downloads: listed.value };
+    }
+    const tab = await this.findBrowserTab(session, input.tabId);
+    const approved = await this.requestTargetApproval(tabTargetDescriptor(tab));
+    if (!approved) {
+      throw new IpcError("target_mismatch", "target change was not approved");
+    }
+    if (input.action === "snapshot") {
+      const result = await session.snapshot(input.tabId);
+      if (result.kind !== "ok") {
+        throw browserBlockedError(result.reason, result.message);
+      }
+      return { kind: "snapshot", snapshot: result.value, tab };
+    }
+    const result = await session.listFields(input.tabId);
+    if (result.kind !== "ok") {
+      throw browserBlockedError(result.reason, result.message);
+    }
+    return { kind: "list_fields", fields: result.value, tab };
+  }
+
+  async browserAct(input: BrowserActInput): Promise<void> {
+    const session = await this.ensureBrowserSession();
+    if (input.action !== "cancel_download") {
+      const tab = await this.findBrowserTab(session, input.tabId);
+      const approved = await this.requestTargetApproval(tabTargetDescriptor(tab));
+      if (!approved) {
+        throw new IpcError("target_mismatch", "target change was not approved");
+      }
+    }
+    let outcome: BrowserOutcome;
+    switch (input.action) {
+      case "navigate":
+        outcome = await session.navigate(input.tabId, input.url);
+        break;
+      case "click":
+        outcome = await session.clickElement({
+          tabId: input.tabId,
+          nodeId: input.nodeId,
+          sceneRevision: input.sceneRevision,
+          ...(input.button === undefined ? {} : { button: input.button }),
+          ...(input.count === undefined ? {} : { count: input.count }),
+          ...(input.important === undefined ? {} : { important: input.important }),
+        });
+        break;
+      case "fill":
+        outcome = await session.fillField({
+          tabId: input.tabId,
+          fieldId: input.fieldId,
+          value: input.value,
+          ...(input.sceneRevision === undefined ? {} : { sceneRevision: input.sceneRevision }),
+        });
+        break;
+      case "check":
+        outcome = await session.setChecked({
+          tabId: input.tabId,
+          fieldId: input.fieldId,
+          checked: input.checked,
+          ...(input.sceneRevision === undefined ? {} : { sceneRevision: input.sceneRevision }),
+        });
+        break;
+      case "select":
+        outcome = await session.selectOption({
+          tabId: input.tabId,
+          fieldId: input.fieldId,
+          value: input.value,
+          ...(input.sceneRevision === undefined ? {} : { sceneRevision: input.sceneRevision }),
+        });
+        break;
+      case "upload":
+        outcome = await session.uploadFile({
+          tabId: input.tabId,
+          fieldId: input.fieldId,
+          filePath: input.filePath,
+          ...(input.sceneRevision === undefined ? {} : { sceneRevision: input.sceneRevision }),
+        });
+        break;
+      case "cancel_download":
+        outcome = await session.cancelDownload(input.downloadId);
+        break;
+    }
+    if (outcome.kind !== "ok") {
+      throw browserBlockedError(outcome.reason, outcome.message);
+    }
+  }
+
+  async stopOperations(): Promise<void> {
+    this.stopController.stop("emergency_stop");
+    this.approvals.stop();
+    await this.desktopTransport.emergencyStop("emergency_stop");
+    await this.stopBrowserSession();
+  }
+
+  private desktopOperationRequest(
+    action: DesktopAction,
+    observation: ObservationData,
+  ): OperationRequest {
+    const elementId = "elementId" in action ? action.elementId : undefined;
+    return {
+      kind: "normal",
+      target: windowTargetDescriptor(observation.target_id),
+      origin: "user",
+      withinRequestScope: true,
+      draft: false,
+      guidanceOnly: false,
+      observationId: observation.observation_id,
+      ...(elementId === undefined ? {} : { elementId }),
+    };
+  }
+
+  private async resolveOperationGrant(
+    request: OperationRequest,
+  ): Promise<
+    | { readonly kind: "allow"; readonly grant?: OperationGrant }
+    | { readonly kind: "deny"; readonly reason: string }
+  > {
+    const decision = this.approvals.evaluateOperation(request);
+    if (decision.kind === "deny") {
+      return { kind: "deny", reason: decision.reason };
+    }
+    if (decision.kind === "allow") {
+      return { kind: "allow" };
+    }
+    if (this.approvalPrompt === null) {
+      return { kind: "deny", reason: "approval_ui_unavailable" };
+    }
+    const outcome = await promptOperationApproval(this.approvalPrompt, this.approvals, request);
+    if (outcome.kind !== "granted") {
+      return { kind: "deny", reason: outcome.reason };
+    }
+    return { kind: "allow", grant: outcome.grant };
+  }
+
+  private throwOnOperationResult(result: OperationResult<unknown>): void {
+    if (result.kind === "ok") {
+      return;
+    }
+    if (result.kind === "unknown") {
+      throw new IpcError("native_error", result.message ?? "operation result is unknown");
+    }
+    const detail = result.message ?? result.detail ?? result.reason;
+    switch (result.reason) {
+      case "stopped":
+      case "no_active_session":
+      case "session_stopped":
+        throw new IpcError("stopped", detail);
+      case "stale_observation":
+        throw new IpcError("stale_observation", detail);
+      case "stale_target":
+        throw new IpcError("stale_target", detail);
+      case "target_mismatch":
+      case "session_mismatch":
+        throw new IpcError("target_mismatch", detail);
+      case "duplicate_operation":
+        throw new IpcError("duplicate_command", detail);
+      default:
+        throw new IpcError("operation_denied", detail);
+    }
+  }
+
+  private async ensureBrowserSession(): Promise<BrowserSession> {
+    const existing = this.browserSession;
+    if (existing !== null && existing.currentState === "running") {
+      return existing;
+    }
+    if (existing !== null && existing.currentState === "stopped") {
+      this.browserSession = null;
+    }
+    if (this.browserStarting !== null) {
+      return this.browserStarting;
+    }
+    const session = this.createBrowserSession();
+    this.browserSession = session;
+    const starting = (async () => {
+      const outcome = await session.start();
+      if (outcome.kind !== "ok") {
+        this.browserSession = null;
+        throw browserBlockedError(
+          outcome.reason,
+          outcome.message === undefined
+            ? "browser failed to start"
+            : `browser failed to start: ${outcome.message}`,
+        );
+      }
+      return session;
+    })();
+    this.browserStarting = starting;
+    try {
+      return await starting;
+    } finally {
+      this.browserStarting = null;
+    }
+  }
+
+  private createBrowserSession(): BrowserSession {
+    if (this.runtimeOptions.browserFactory !== undefined) {
+      return this.runtimeOptions.browserFactory();
+    }
+    const baseDir =
+      this.runtimeOptions.browserProfileBaseDir ??
+      join(homedir(), ".pi-skydive", "browser-profiles");
+    return new BrowserSession({
+      driver: new PlaywrightBrowserDriver(),
+      profileBaseDir: baseDir,
+      profileId: "default",
+      inputEnabled: true,
+      authorizer: (request) => this.authorizeBrowser(request),
+    });
+  }
+
+  private async authorizeBrowser(
+    request: BrowserAuthorizationRequest,
+  ): Promise<BrowserAuthorizationDecision> {
+    const site = request.tab === null ? siteForUrl(request.url ?? "") : siteForUrl(request.tab.url);
+    const target: TargetDescriptor =
+      request.tab === null
+        ? {
+            kind: "tab",
+            targetId: `browser:${site.length > 0 ? site : "new"}`,
+            site,
+            openedByTask: true,
+          }
+        : tabTargetDescriptor(request.tab);
+    const operationRequest: OperationRequest = {
+      kind: request.important ? "unknown" : "normal",
+      target,
+      origin: "user",
+      withinRequestScope: !request.external,
+      draft: false,
+      guidanceOnly: false,
+    };
+    const resolved = await this.resolveOperationGrant(operationRequest);
+    if (resolved.kind === "deny") {
+      return { kind: "blocked", reason: resolved.reason };
+    }
+    if (resolved.grant !== undefined) {
+      if (!this.approvals.authorizeOperation(operationRequest, resolved.grant)) {
+        return { kind: "blocked", reason: "approval_invalid" };
+      }
+    }
+    return { kind: "allow" };
+  }
+
+  private async findBrowserTab(session: BrowserSession, tabId: string): Promise<TabInfo> {
+    const listed = await session.listTabs();
+    if (listed.kind !== "ok") {
+      throw browserBlockedError(listed.reason, listed.message);
+    }
+    const tab = listed.value.find((entry) => entry.tabId === tabId);
+    if (tab === undefined) {
+      throw new IpcError("target_mismatch", `browser tab ${tabId} was not found`);
+    }
+    return tab;
+  }
+
   private async requestTargetApproval(target: TargetDescriptor): Promise<boolean> {
     const request: OperationRequest = {
       kind: "normal",
@@ -628,8 +1126,19 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     this.session = null;
     this.lastObservation = null;
     this.targetVersions.clear();
+    this.stopController.stop("user_stop");
     this.approvals.stop();
+    await this.stopBrowserSession();
     await this.releaseNativeProcess();
+  }
+
+  private async stopBrowserSession(): Promise<void> {
+    const browser = this.browserSession;
+    this.browserSession = null;
+    this.browserStarting = null;
+    if (browser !== null) {
+      await browser.stop();
+    }
   }
 
   private async releaseNativeProcess(): Promise<void> {
@@ -718,6 +1227,338 @@ const ShowHudParams = Type.Object({
   label: Type.Optional(Type.String()),
 });
 const ClearHudParams = Type.Object({});
+const ActParams = Type.Object({
+  action: Type.Union([
+    Type.Literal("mouse_move"),
+    Type.Literal("click"),
+    Type.Literal("element_click"),
+    Type.Literal("drag"),
+    Type.Literal("scroll"),
+    Type.Literal("text"),
+    Type.Literal("key"),
+    Type.Literal("window_focus"),
+    Type.Literal("window_move"),
+    Type.Literal("window_resize"),
+  ]),
+  x: Type.Optional(Type.Integer()),
+  y: Type.Optional(Type.Integer()),
+  element_id: Type.Optional(Type.String({ minLength: 1 })),
+  button: Type.Optional(
+    Type.Union([Type.Literal("left"), Type.Literal("right"), Type.Literal("middle")]),
+  ),
+  count: Type.Optional(Type.Union([Type.Literal(1), Type.Literal(2), Type.Literal(3)])),
+  from_x: Type.Optional(Type.Integer()),
+  from_y: Type.Optional(Type.Integer()),
+  to_x: Type.Optional(Type.Integer()),
+  to_y: Type.Optional(Type.Integer()),
+  direction: Type.Optional(Type.Union([Type.Literal("vertical"), Type.Literal("horizontal")])),
+  amount: Type.Optional(Type.Integer()),
+  text: Type.Optional(Type.String()),
+  keys: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+  width: Type.Optional(Type.Integer({ minimum: 1 })),
+  height: Type.Optional(Type.Integer({ minimum: 1 })),
+});
+const BrowserTabsParams = Type.Object({
+  action: Type.Union([
+    Type.Literal("list"),
+    Type.Literal("open"),
+    Type.Literal("close"),
+    Type.Literal("activate"),
+  ]),
+  url: Type.Optional(Type.String({ minLength: 1 })),
+  tab_id: Type.Optional(Type.String({ minLength: 1 })),
+});
+const BrowserObserveParams = Type.Object({
+  action: Type.Union([
+    Type.Literal("snapshot"),
+    Type.Literal("list_fields"),
+    Type.Literal("list_downloads"),
+  ]),
+  tab_id: Type.Optional(Type.String({ minLength: 1 })),
+});
+const BrowserActParams = Type.Object({
+  action: Type.Union([
+    Type.Literal("navigate"),
+    Type.Literal("click"),
+    Type.Literal("fill"),
+    Type.Literal("check"),
+    Type.Literal("select"),
+    Type.Literal("upload"),
+    Type.Literal("cancel_download"),
+  ]),
+  tab_id: Type.Optional(Type.String({ minLength: 1 })),
+  url: Type.Optional(Type.String({ minLength: 1 })),
+  node_id: Type.Optional(Type.String({ minLength: 1 })),
+  scene_revision: Type.Optional(Type.Integer({ minimum: 0 })),
+  field_id: Type.Optional(Type.String({ minLength: 1 })),
+  value: Type.Optional(Type.String()),
+  checked: Type.Optional(Type.Boolean()),
+  file_path: Type.Optional(Type.String({ minLength: 1 })),
+  important: Type.Optional(Type.Boolean()),
+  button: Type.Optional(
+    Type.Union([Type.Literal("left"), Type.Literal("right"), Type.Literal("middle")]),
+  ),
+  count: Type.Optional(Type.Union([Type.Literal(1), Type.Literal(2), Type.Literal(3)])),
+  download_id: Type.Optional(Type.String({ minLength: 1 })),
+});
+const StopParams = Type.Object({});
+
+function requiredNumber(value: number | undefined, name: string): number {
+  if (value === undefined) {
+    throw new Error(`${name} is required`);
+  }
+  return value;
+}
+
+function requiredString(value: string | undefined, name: string): string {
+  if (value === undefined) {
+    throw new Error(`${name} is required`);
+  }
+  return value;
+}
+
+function hasPoint(params: Static<typeof ActParams>): boolean {
+  return params.x !== undefined && params.y !== undefined;
+}
+
+function desktopActionFromParams(params: Static<typeof ActParams>): DesktopAction {
+  const point = {
+    ...(params.x === undefined ? {} : { x: params.x }),
+    ...(params.y === undefined ? {} : { y: params.y }),
+    ...(params.element_id === undefined ? {} : { elementId: params.element_id }),
+  };
+  switch (params.action) {
+    case "mouse_move":
+      if (!hasPoint(params) && params.element_id === undefined) {
+        throw new Error("mouse_move requires x and y or element_id");
+      }
+      return { kind: "mouse_move", ...point };
+    case "click":
+    case "element_click":
+      if (!hasPoint(params) && params.element_id === undefined) {
+        throw new Error("click requires x and y or element_id");
+      }
+      if (params.action === "element_click" && params.element_id === undefined) {
+        throw new Error("element_click requires element_id");
+      }
+      return {
+        kind: "click",
+        ...point,
+        ...(params.button === undefined ? {} : { button: params.button }),
+        ...(params.count === undefined ? {} : { count: params.count }),
+      };
+    case "drag":
+      return {
+        kind: "drag",
+        fromX: requiredNumber(params.from_x, "from_x"),
+        fromY: requiredNumber(params.from_y, "from_y"),
+        toX: requiredNumber(params.to_x, "to_x"),
+        toY: requiredNumber(params.to_y, "to_y"),
+        ...(params.button === undefined ? {} : { button: params.button }),
+      };
+    case "scroll":
+      return {
+        kind: "scroll",
+        ...point,
+        direction: params.direction ?? "vertical",
+        amount: requiredNumber(params.amount, "amount"),
+      };
+    case "text":
+      return { kind: "text", text: requiredString(params.text, "text") };
+    case "key": {
+      if (params.keys === undefined || params.keys.length === 0) {
+        throw new Error("keys is required");
+      }
+      return { kind: "key", keys: params.keys };
+    }
+    case "window_focus":
+      return { kind: "window_focus" };
+    case "window_move":
+      return {
+        kind: "window_move",
+        x: requiredNumber(params.x, "x"),
+        y: requiredNumber(params.y, "y"),
+      };
+    case "window_resize":
+      return {
+        kind: "window_resize",
+        width: requiredNumber(params.width, "width"),
+        height: requiredNumber(params.height, "height"),
+      };
+  }
+}
+
+function browserTabsInputFromParams(params: Static<typeof BrowserTabsParams>): BrowserTabsInput {
+  switch (params.action) {
+    case "list":
+      return { action: "list" };
+    case "open":
+      return { action: "open", url: requiredString(params.url, "url") };
+    case "close":
+      return { action: "close", tabId: requiredString(params.tab_id, "tab_id") };
+    case "activate":
+      return { action: "activate", tabId: requiredString(params.tab_id, "tab_id") };
+  }
+}
+
+function browserObserveInputFromParams(
+  params: Static<typeof BrowserObserveParams>,
+): BrowserObserveInput {
+  switch (params.action) {
+    case "snapshot":
+      return { action: "snapshot", tabId: requiredString(params.tab_id, "tab_id") };
+    case "list_fields":
+      return { action: "list_fields", tabId: requiredString(params.tab_id, "tab_id") };
+    case "list_downloads":
+      return { action: "list_downloads" };
+  }
+}
+
+function browserActInputFromParams(params: Static<typeof BrowserActParams>): BrowserActInput {
+  const sceneRevision = params.scene_revision;
+  switch (params.action) {
+    case "navigate":
+      return {
+        action: "navigate",
+        tabId: requiredString(params.tab_id, "tab_id"),
+        url: requiredString(params.url, "url"),
+      };
+    case "click":
+      return {
+        action: "click",
+        tabId: requiredString(params.tab_id, "tab_id"),
+        nodeId: requiredString(params.node_id, "node_id"),
+        sceneRevision: requiredNumber(sceneRevision, "scene_revision"),
+        ...(params.button === undefined ? {} : { button: params.button }),
+        ...(params.count === undefined ? {} : { count: params.count }),
+        ...(params.important === undefined ? {} : { important: params.important }),
+      };
+    case "fill":
+      return {
+        action: "fill",
+        tabId: requiredString(params.tab_id, "tab_id"),
+        fieldId: requiredString(params.field_id, "field_id"),
+        value: requiredString(params.value, "value"),
+        ...(sceneRevision === undefined ? {} : { sceneRevision }),
+      };
+    case "check":
+      if (params.checked === undefined) {
+        throw new Error("checked is required");
+      }
+      return {
+        action: "check",
+        tabId: requiredString(params.tab_id, "tab_id"),
+        fieldId: requiredString(params.field_id, "field_id"),
+        checked: params.checked,
+        ...(sceneRevision === undefined ? {} : { sceneRevision }),
+      };
+    case "select":
+      return {
+        action: "select",
+        tabId: requiredString(params.tab_id, "tab_id"),
+        fieldId: requiredString(params.field_id, "field_id"),
+        value: requiredString(params.value, "value"),
+        ...(sceneRevision === undefined ? {} : { sceneRevision }),
+      };
+    case "upload":
+      return {
+        action: "upload",
+        tabId: requiredString(params.tab_id, "tab_id"),
+        fieldId: requiredString(params.field_id, "field_id"),
+        filePath: requiredString(params.file_path, "file_path"),
+        ...(sceneRevision === undefined ? {} : { sceneRevision }),
+      };
+    case "cancel_download":
+      return {
+        action: "cancel_download",
+        downloadId: requiredString(params.download_id, "download_id"),
+      };
+  }
+}
+
+function formatTabLine(tab: TabInfo): string {
+  return `${tab.tabId} url="${tab.url}" title="${tab.title}" openedByTask=${tab.openedByTask}`;
+}
+
+function formatTabs(tabs: readonly TabInfo[]): string {
+  if (tabs.length === 0) {
+    return "No browser tabs are open.";
+  }
+  return tabs.map(formatTabLine).join("\n");
+}
+
+const INTERACTIVE_TAGS: ReadonlySet<string> = new Set([
+  "a",
+  "button",
+  "input",
+  "select",
+  "textarea",
+  "option",
+  "label",
+]);
+
+function formatDomNodes(dom: DomNode, depth = 0, lines: string[] = []): string[] {
+  if (lines.length >= 200) {
+    return lines;
+  }
+  const attributes = dom.attributes;
+  const interactive = INTERACTIVE_TAGS.has(dom.tagName) || attributes.role !== undefined;
+  if (dom.tagName !== "#text" && interactive) {
+    const parts = [`${dom.nodeId} <${dom.tagName}>`];
+    for (const key of ["id", "name", "type", "role", "aria-label", "placeholder", "href"]) {
+      const value = attributes[key];
+      if (value !== undefined && value.length > 0) {
+        parts.push(`${key}="${value}"`);
+      }
+    }
+    const text = dom.children
+      .filter((child) => child.tagName === "#text" && child.text !== undefined)
+      .map((child) => child.text)
+      .join(" ");
+    if (text.length > 0) {
+      parts.push(`text="${text.slice(0, 80)}"`);
+    }
+    lines.push(`${"  ".repeat(depth)}${parts.join(" ")}`);
+  }
+  for (const child of dom.children) {
+    formatDomNodes(child, depth + 1, lines);
+  }
+  return lines;
+}
+
+function formatBrowserObserve(result: BrowserObserveResult): string {
+  switch (result.kind) {
+    case "snapshot": {
+      const header = `Page "${result.snapshot.title}" (${result.snapshot.url}) tab=${result.tab.tabId} scene_revision=${result.snapshot.sceneRevision}`;
+      const lines = formatDomNodes(result.snapshot.dom);
+      return lines.length === 0
+        ? `${header}\nNo interactive DOM nodes were found.`
+        : `${header}\n${lines.join("\n")}`;
+    }
+    case "list_fields":
+      if (result.fields.length === 0) {
+        return "No form fields were found.";
+      }
+      return result.fields
+        .map((field) => {
+          const value = field.value === undefined ? "" : ` value="${field.value}"`;
+          const options =
+            field.options === undefined ? "" : ` options=${JSON.stringify(field.options)}`;
+          return `${field.fieldId} [${field.type}] "${field.label}" required=${field.required}${value}${options}`;
+        })
+        .join("\n");
+    case "list_downloads":
+      if (result.downloads.length === 0) {
+        return "No downloads were recorded.";
+      }
+      return result.downloads
+        .map((download) => {
+          const path = download.filePath === undefined ? "" : ` path="${download.filePath}"`;
+          return `${download.downloadId} ${download.state} url="${download.url}" filename="${download.suggestedFilename}"${path}`;
+        })
+        .join("\n");
+  }
+}
 
 export function createDesktopToolSpecs(runtime: DesktopToolRuntime) {
   const windows: DesktopToolSpec<typeof WindowsParams> = {
@@ -840,6 +1681,128 @@ export function createDesktopToolSpecs(runtime: DesktopToolRuntime) {
   return { windows, observe, showHud, clearHud };
 }
 
+export function createOperationToolSpecs(runtime: SkydiveToolRuntime) {
+  const act: DesktopToolSpec<typeof ActParams> = {
+    name: "skydive_act",
+    label: "Skydive act",
+    description:
+      "Perform a desktop input action on the current observed window: mouse_move, click, element_click, drag, scroll, text, key, window_focus, window_move, or window_resize. Operations pass the shared approval and stop gate before input; important actions may require user approval.",
+    promptSnippet:
+      "skydive_act: move, click, drag, scroll, type, press keys, or manipulate the observed window",
+    parameters: ActParams,
+    async run(params) {
+      try {
+        const action = desktopActionFromParams(params);
+        await runtime.act(action);
+        return {
+          content: [{ type: "text", text: `Skydive desktop action ${action.kind} completed.` }],
+          details: { ok: true, action: action.kind },
+        };
+      } catch (error) {
+        return toolFailure("skydive_act", error);
+      }
+    },
+  };
+
+  const browserTabs: DesktopToolSpec<typeof BrowserTabsParams> = {
+    name: "skydive_browser_tabs",
+    label: "Skydive browser tabs",
+    description:
+      "Manage tabs in the dedicated Skydive browser: list tabs, open a tab (local targets by default; external sites require user approval), close a tab, or activate a tab.",
+    promptSnippet: "skydive_browser_tabs: list, open, close, or activate dedicated browser tabs",
+    parameters: BrowserTabsParams,
+    async run(params) {
+      try {
+        const input = browserTabsInputFromParams(params);
+        const result = await runtime.browserTabs(input);
+        if (result.tabs !== undefined) {
+          return {
+            content: [{ type: "text", text: formatTabs(result.tabs) }],
+            details: { ok: true, tabs: result.tabs },
+          };
+        }
+        if (result.tab !== undefined) {
+          return {
+            content: [{ type: "text", text: formatTabLine(result.tab) }],
+            details: { ok: true, tab: result.tab },
+          };
+        }
+        return {
+          content: [{ type: "text", text: `Skydive browser tab ${input.action} completed.` }],
+          details: { ok: true, action: input.action },
+        };
+      } catch (error) {
+        return toolFailure("skydive_browser_tabs", error);
+      }
+    },
+  };
+
+  const browserObserve: DesktopToolSpec<typeof BrowserObserveParams> = {
+    name: "skydive_browser_observe",
+    label: "Skydive browser observe",
+    description:
+      "Read the dedicated browser page structure: snapshot the DOM and accessibility tree with a scene_revision, list form fields, or list downloads. Sending page content to the model requires send permission for the current destination.",
+    promptSnippet: "skydive_browser_observe: inspect a browser tab DOM, form fields, or downloads",
+    parameters: BrowserObserveParams,
+    async run(params) {
+      try {
+        const input = browserObserveInputFromParams(params);
+        const result = await runtime.browserObserve(input);
+        return {
+          content: [{ type: "text", text: formatBrowserObserve(result) }],
+          details: { ok: true, result },
+        };
+      } catch (error) {
+        return toolFailure("skydive_browser_observe", error);
+      }
+    },
+  };
+
+  const browserAct: DesktopToolSpec<typeof BrowserActParams> = {
+    name: "skydive_browser_act",
+    label: "Skydive browser act",
+    description:
+      "Act on a dedicated browser tab: navigate, click a DOM node by node_id and scene_revision, fill a field, check a checkbox, select an option, upload a file, or cancel a download. External navigation and important actions require approval; stale DOM references are rejected.",
+    promptSnippet:
+      "skydive_browser_act: navigate, click, fill, check, select, upload, or cancel downloads",
+    parameters: BrowserActParams,
+    async run(params) {
+      try {
+        const input = browserActInputFromParams(params);
+        await runtime.browserAct(input);
+        return {
+          content: [{ type: "text", text: `Skydive browser action ${input.action} completed.` }],
+          details: { ok: true, action: input.action },
+        };
+      } catch (error) {
+        return toolFailure("skydive_browser_act", error);
+      }
+    },
+  };
+
+  const stop: DesktopToolSpec<typeof StopParams> = {
+    name: "skydive_stop",
+    label: "Skydive stop",
+    description:
+      "Immediately stop all Skydive desktop and browser operations, discard queued operations, release pressed keys and mouse buttons, and return to final approval mode. Use this emergency stop when automation must halt.",
+    promptSnippet: "skydive_stop: emergency stop all desktop and browser operations",
+    parameters: StopParams,
+    async run() {
+      try {
+        await runtime.stopOperations();
+        return {
+          content: [{ type: "text", text: "Skydive operations stopped." }],
+          details: { ok: true, stopped: true },
+        };
+      } catch (error) {
+        return toolFailure("skydive_stop", error);
+      }
+    },
+  };
+
+  return { act, browserTabs, browserObserve, browserAct, stop };
+}
+
 export interface DesktopToolContextLike {
   ui: {
     confirm(title: string, message: string): Promise<boolean>;
@@ -870,12 +1833,18 @@ function registerToolSpec<TParams extends TSchema>(
 
 export function registerDesktopTools(
   pi: DesktopToolRegistrar,
-  runtime: DesktopToolRuntime,
+  runtime: SkydiveToolRuntime,
   onContext?: (ctx: DesktopToolContextLike) => void,
 ): void {
   const specs = createDesktopToolSpecs(runtime);
+  const operations = createOperationToolSpecs(runtime);
   registerToolSpec(pi, specs.windows, onContext);
   registerToolSpec(pi, specs.observe, onContext);
   registerToolSpec(pi, specs.showHud, onContext);
   registerToolSpec(pi, specs.clearHud, onContext);
+  registerToolSpec(pi, operations.act, onContext);
+  registerToolSpec(pi, operations.browserTabs, onContext);
+  registerToolSpec(pi, operations.browserObserve, onContext);
+  registerToolSpec(pi, operations.browserAct, onContext);
+  registerToolSpec(pi, operations.stop, onContext);
 }

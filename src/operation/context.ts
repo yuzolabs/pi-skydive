@@ -1,6 +1,6 @@
 import type { IpcSession } from "../ipc/session";
 import type { StopController } from "./stop";
-import type { ExecutionContext } from "./types";
+import type { ExecutionContext, OperationExpectation } from "./types";
 
 export function executionContextFromSession(
   session: IpcSession | null,
@@ -27,5 +27,23 @@ export function executionContextFromSession(
     permissionGeneration: session.currentPermissionGeneration,
     interruptGeneration: Math.max(session.currentInterruptGeneration, stopGeneration),
     stopped: stop.isStopped || session.state === "stopped",
+  };
+}
+
+export function operationExpectationFromSession(
+  session: IpcSession | null,
+  stop: StopController,
+): OperationExpectation | null {
+  if (session === null || session.state !== "ready") {
+    return null;
+  }
+  const target = session.currentTarget;
+  return {
+    sessionId: session.sessionId,
+    targetId: target.targetId,
+    targetVersion: target.targetVersion,
+    observationId: target.observationId,
+    permissionGeneration: session.currentPermissionGeneration,
+    interruptGeneration: Math.max(session.currentInterruptGeneration, stop.interruptGeneration),
   };
 }

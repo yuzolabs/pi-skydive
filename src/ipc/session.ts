@@ -28,6 +28,7 @@ export type IpcErrorCode =
   | "command_timeout"
   | "native_error"
   | "invalid_response"
+  | "operation_denied"
   | "not_ready";
 
 export class IpcError extends Error {
