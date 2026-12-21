@@ -62,6 +62,12 @@ async function startServer(): Promise<{ url: string; close: () => void }> {
       response.end();
       return;
     }
+    if (path === "/download") {
+      response.setHeader("Content-Disposition", 'attachment; filename="report.txt"');
+      response.setHeader("Content-Type", "text/plain");
+      response.end("skydive download");
+      return;
+    }
     if (path === "/form") {
       response.setHeader("Content-Type", "text/html; charset=utf-8");
       response.end(
@@ -102,6 +108,7 @@ async function main(): Promise<number> {
   const uploadPath = join(tempRoot, "upload.txt");
   writeFileSync(uploadPath, "upload");
   const profileBaseDir = join(tempRoot, "profiles");
+  const activeSessions: BrowserSession[] = [];
   try {
     const first = new BrowserSession({
       driver: new PlaywrightBrowserDriver({ headless: true, executablePath }),
@@ -109,6 +116,7 @@ async function main(): Promise<number> {
       profileId: "verify",
       inputEnabled: true,
     });
+    activeSessions.push(first);
     const started = await first.start();
     if (started.kind !== "ok") {
       console.error("first start failed", started);
@@ -128,6 +136,7 @@ async function main(): Promise<number> {
       profileId: "verify",
       inputEnabled: true,
     });
+    activeSessions.push(second);
     const started2 = await second.start();
     if (started2.kind !== "ok") {
       console.error("second start failed", started2);
@@ -208,6 +217,7 @@ async function main(): Promise<number> {
       profileBaseDir,
       profileId: "guard",
     });
+    activeSessions.push(guardSession);
     const guardStart = await guardSession.start();
     if (guardStart.kind !== "ok") {
       console.error("guard session start failed", guardStart);
@@ -219,8 +229,57 @@ async function main(): Promise<number> {
       await guardSession.stop();
       return 1;
     }
-    await guardSession.stop();
     console.log("external target guard: blocked");
+    const tabsBefore = await guardSession.listTabs();
+    const redirect = await guardSession.openLocalTab(`${server.url}/redirect`);
+    if (redirect.kind !== "blocked") {
+      console.error("external redirect was not blocked", redirect);
+      await guardSession.stop();
+      return 1;
+    }
+    const tabsAfter = await guardSession.listTabs();
+    if (
+      tabsBefore.kind !== "ok" ||
+      tabsAfter.kind !== "ok" ||
+      tabsAfter.value.length !== tabsBefore.value.length
+    ) {
+      console.error("a failed navigation leaked a tab", { tabsBefore, tabsAfter });
+      await guardSession.stop();
+      return 1;
+    }
+    console.log("external redirect guard: blocked without leaking a tab");
+    await guardSession.stop();
+
+    const downloadSession = new BrowserSession({
+      driver: new PlaywrightBrowserDriver({ headless: true, executablePath }),
+      profileBaseDir,
+      profileId: "download",
+    });
+    activeSessions.push(downloadSession);
+    const downloadStart = await downloadSession.start();
+    if (downloadStart.kind !== "ok") {
+      console.error("download session start failed", downloadStart);
+      return 1;
+    }
+    await downloadSession.openLocalTab(`${server.url}/download`);
+    let downloadPath: string | undefined;
+    const downloadDeadline = Date.now() + 5000;
+    while (Date.now() < downloadDeadline) {
+      const listed = await downloadSession.listDownloads();
+      if (listed.kind === "ok") {
+        downloadPath = listed.value.find((record) => record.state === "completed")?.filePath;
+        if (downloadPath !== undefined) {
+          break;
+        }
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    }
+    await downloadSession.stop();
+    if (downloadPath === undefined || !existsSync(downloadPath)) {
+      console.error("downloaded file did not survive the session stop", downloadPath);
+      return 1;
+    }
+    console.log("download persisted after stop");
 
     const durations: number[] = [];
     for (let index = 0; index < SAMPLES; index += 1) {
@@ -229,6 +288,7 @@ async function main(): Promise<number> {
         profileBaseDir,
         profileId: `launch-${index}`,
       });
+      activeSessions.push(session);
       const startedAt = performance.now();
       const result = await session.start();
       durations.push(performance.now() - startedAt);
@@ -251,8 +311,11 @@ async function main(): Promise<number> {
     console.log("OK browser verification passed");
     return 0;
   } finally {
+    for (const session of activeSessions) {
+      await session.stop().catch(() => undefined);
+    }
     server.close();
-    rmSync(tempRoot, { recursive: true, force: true });
+    rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 
