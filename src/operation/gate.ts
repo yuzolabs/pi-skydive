@@ -16,7 +16,7 @@ import {
 export interface OperationGateOptions {
   readonly approvals: ApprovalController;
   readonly stop?: StopController;
-  readonly context: () => ExecutionContext;
+  readonly context: (command: OperationCommand<unknown>) => ExecutionContext;
   readonly verifySendPermission?: (request: OperationRequest) => boolean;
 }
 
@@ -33,7 +33,7 @@ function errorMessage(error: unknown): string {
 export class OperationGate {
   private readonly approvals: ApprovalController;
   private readonly stop: StopController;
-  private readonly context: () => ExecutionContext;
+  private readonly context: (command: OperationCommand<unknown>) => ExecutionContext;
   private readonly verifySendPermission: ((request: OperationRequest) => boolean) | undefined;
   private readonly seenOperationIds = new Set<string>();
   private readonly queue: QueuedOperation[] = [];
@@ -237,7 +237,7 @@ export class OperationGate {
   }
 
   private verify(command: OperationCommand<unknown>): OperationBlocked | null {
-    const context = this.context();
+    const context = this.context(command);
     if (this.stop.isStopped || context.stopped || this.approvals.snapshot().stopped) {
       return { kind: "blocked", reason: "stopped" };
     }

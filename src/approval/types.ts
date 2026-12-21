@@ -35,6 +35,7 @@ export interface OperationRequest {
   readonly guidanceOnly: boolean;
   readonly observationId?: string;
   readonly elementId?: string;
+  readonly detail?: string;
 }
 
 export type OperationDenyReason =

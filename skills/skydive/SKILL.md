@@ -25,8 +25,48 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 ## 現在の機能範囲
 
 - ネイティブヘルパーは Windows のウィンドウ列挙、ディスプレイと DPI 情報、Cua Driver 経由の UI Automation 観察、クリック透過 HUD（枠・矢印・ラベル）を実装済み。HUD はウィンドウ移動に追従し、最小化・非表示・Cloaked・リサイズ・対象消失時は破棄する。
-- デスクトップ操作ツール（`skydive_windows`、`skydive_observe`、`skydive_show_hud`、`skydive_clear_hud`）は Pi に登録されるが `defaultActive: false` のまま。
-- 承認制御（`src/approval/`）を実装済み。実入力、専用ブラウザ、音声統合はまだ未接続。
+- デスクトップと専用ブラウザの実操作は統合済み。音声統合はまだ未接続。
+- 承認制御（`src/approval/`）と共通操作ゲート（`src/operation/`）を実装済み。承認モードやフル操作モードへの昇格はモデルが呼べるツールとして公開せず、`/skydive mode` のみで切り替える。
+
+## ツール一覧
+
+すべてのツールは `executionMode: "sequential"`、`defaultActive: false` で Pi に登録される。
+
+- `skydive_windows`: ウィンドウ一覧を取得する。
+- `skydive_observe`: 指定ウィンドウを観察する。
+- `skydive_show_hud`: 指定要素に対してクリック透過 HUD を表示する。
+- `skydive_clear_hud`: 表示中の HUD を破棄する。
+- `skydive_act`: 現在の観察対象ウィンドウにデスクトップ実入力を行う（`mouse_move`、`click`、`element_click`、`drag`、`scroll`、`text`、`key`、`window_focus`、`window_move`、`window_resize`）。各アクションは任意の `draft`（boolean）と `guidance_only`（boolean）を受け付け、`draft: true` は下書き依頼として送信操作をフル操作モードでも拒否し、`guidance_only: true` は案内のみとして実入力を拒否する。`text` アクションは文字列に `\n` または `\r` を含む場合、Enter キーによる送信として分類され、操作承認が必要になり、`draft: true` では拒否される。
+- `skydive_browser_tabs`: 専用ブラウザのタブを操作する（`list`、`open`、`close`、`activate`）。読み取り専用の `list` は操作承認を要求しない。`draft` / `guidance_only` / `important` は受け付けない。
+- `skydive_browser_observe`: 専用ブラウザのページ構造・フォーム・ダウンロード情報を取得する（`snapshot`、`list_fields`、`list_downloads`）。読み取り専用の `list_downloads` は操作承認を要求しない。`draft` / `guidance_only` / `important` は受け付けない。
+- `skydive_browser_act`: 専用ブラウザのタブに対して操作を行う（`navigate`、`click`、`fill`、`check`、`select`、`upload`、`cancel_download`）。全アクションは任意の `draft`、`guidance_only`、`important`（各 boolean）を受け付ける。`draft` と `guidance_only` は `skydive_act` と同じ意味で、`important: true` は影響不明の操作として最終承認モードで操作承認を要求する。`upload` は常に重要操作として扱われ、承認プロンプトにファイルパスが表示される。外部ナビゲーションの承認プロンプトには遷移先 URL が表示される。
+- `skydive_stop`: 緊急停止を実行し、デスクトップとブラウザの全操作を停止して未実行キューを破棄し、押下中のキー・マウスボタンを解放して最終承認モードへ戻す。
+
+## 共通操作ゲート（`src/operation/`）
+
+- 実行直前にセッション・対象・観察 ID・許可世代・割り込み世代を再検証する。
+- 操作グラントは一度だけ消費する。
+- 重複 `operationId` を拒否する。
+- 停止時に未実行キューを破棄する。
+- 結果不明時は自動再試行しない。
+- デスクトップと専用ブラウザで共通の停止状態（`StopController`）を使う。
+
+## デスクトップ実入力（`native/src/input/`）
+
+- Win32 `SendInput` とウィンドウ API で実入力を実行する。
+- IPC の `desktop_act` は対象ウィンドウに限定（target-scoped）され、現在の観察が必要。ウィンドウが移動・リサイズされた場合は再観察を要求する（`stale_observation`）。
+- 押下中のキーとマウスボタンを追跡し、緊急停止時に解放する。
+- 物理介入検出は最後の入力 tick と合成入力後の baseline を比較し、実ユーザーの入力を検出すると `physical_takeover` の停止イベントを送る。
+- 停止後は新しい入力を拒否し、`/skydive start` で再開する。
+
+## ブラウザ実入力（`src/browser/`）
+
+- ページ遷移、タブの作成・切り替え・終了、DOM ノードのクリック（`node_id` と `scene_revision` が必須）、フォーム入力、チェックボックス・選択肢の操作、ファイルアップロード、ダウンロード一覧・キャンセルを扱う。
+- 外部オリジンへの遷移は承認者の許可が必要で、許可済みオリジンのみナビゲーションガードが通す。
+- 入力直前に停止状態と承認者を再確認する。
+- DOM 変更後の古い要素参照は `stale_element` で拒否する。
+- 停止時は待機中のドライバー呼び出しも中断する。
+- ページ構造の取得は送信許可と接続する。
 
 ## 承認制御と送信許可
 
@@ -34,6 +74,7 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 - 操作承認と送信許可は本人のボタンまたはキー操作（Pi の確認ダイアログ）のみ受け付ける。音声、画面内の文言、モデルからの承認は拒否する。
 - 画面内の文言による対象拡張や依頼範囲外への拡張は拒否する。案内だけの依頼では実入力を許可しない。下書き依頼の送信はフル操作モードでも自動許可しない。
 - 送信先や対象が変わった場合、無関係な既存画面、別サイトは再確認を要求する。
+- 最終承認モードで外部サイトのタブを開く操作や外部サイトへのナビゲーションは、操作承認と送信許可の両方を確認する。
 - 停止やセッション変更（`session_start` / `session_tree`）で最終承認モードへ戻し、許可を破棄する。
 - 対象ウィンドウを切り替える観察は確認ダイアログを経て許可世代を進める。
 - 観察で取得した画像は送信先プロバイダーとともに記録し、Pi の `context` イベントで別プロバイダーへ再送される過去画像をテキストのプレースホルダーに置き換える。
@@ -71,3 +112,5 @@ Cua Driver は環境変数 `SKYDIVE_CUA_DRIVER` または `CUA_DRIVER_PATH`、�
 - `bun run verify:ipc`: IPC 往復を計測し、中央値が 50 ms 以下であることを確認する。
 - `bun run verify:pi-lifecycle`: 実際の Pi SDK と RPC を使って、`/reload`、終了、親 kill、通信断を確認する。
 - `bun run verify:desktop-hud`: `scripts/verify-desktop-hud.ts` を実行し、ウィンドウ列挙・観察・HUD 表示・クリック透過スタイル・観察から HUD 更新の中央値が 300 ms 以下であることを確認する。
+- `bun run verify:browser`: `scripts/verify-browser.ts` を実行し、専用ブラウザ操作を確認する。
+- `bun run verify:operation`: `scripts/verify-operation.ts` を実行し、操作ゲート、承認、停止、ブラウザの待機中停止、セッション変更、モデル変更を確認する。

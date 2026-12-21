@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { SkydiveRuntime } from "../src/commands/skydive";
 import { resolveNativeBinaryInfo } from "../src/runtime/native-process";
+import { SkydiveRuntime } from "../src/runtime/skydive";
 
 const OBSERVE_TO_HUD_LIMIT_MS = 300;
 const SAMPLES = 10;

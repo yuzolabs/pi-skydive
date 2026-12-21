@@ -1,8 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ApprovalPromptUi } from "./approval/prompt";
 import type { SendDestination } from "./approval/types";
-import { handleSkydiveCommand, registerDesktopTools, SkydiveRuntime } from "./commands/skydive";
+import { handleSkydiveCommand } from "./commands/skydive";
 import { type AssertInstallationOptions, assertInstallationIntact } from "./integrity/startup";
+import { SkydiveRuntime } from "./runtime/skydive";
+import { registerDesktopTools } from "./tools/register";
 
 export const PACKAGE_NAME = "pi-skydive";
 

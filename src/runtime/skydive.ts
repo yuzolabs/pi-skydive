@@ -1,0 +1,581 @@
+import { createHash, randomUUID } from "node:crypto";
+import { stripDisallowedImages } from "../approval/context";
+import { ApprovalController } from "../approval/controller";
+import {
+  type ApprovalPromptUi,
+  promptOperationApproval,
+  promptSendPermission,
+} from "../approval/prompt";
+import type {
+  ApprovalMode,
+  OperationRequest,
+  SendDestination,
+  TargetDescriptor,
+} from "../approval/types";
+import type { BrowserSession } from "../browser/session";
+import {
+  DesktopInputBackend,
+  type DesktopInputTransport,
+  IpcDesktopInputTransport,
+} from "../desktop/input";
+import { type DesktopOperationOptions, desktopOperationRequest } from "../desktop/operation";
+import type { DesktopAction } from "../desktop/types";
+import type { ListWindowsData, ObservationData } from "../ipc/protocol";
+import { IpcError, IpcSession } from "../ipc/session";
+import { executionContextFromSession, operationExpectationFromSession } from "../operation/context";
+import { OperationGate } from "../operation/gate";
+import { StopController, type StopReason } from "../operation/stop";
+import type { ExecutionContext, OperationCommand } from "../operation/types";
+import {
+  type BrowserActInput,
+  type BrowserObserveInput,
+  type BrowserObserveResult,
+  BrowserOperations,
+  type BrowserTabsInput,
+  type BrowserTabsResult,
+} from "./browser-operations";
+import { errorMessage } from "./errors";
+import { type NativeProcess, spawnNativeProcess, terminateProcess } from "./native-process";
+import { resolveOperationGrant } from "./operation-grant";
+import { throwOnOperationResult } from "./operation-result";
+
+const EXTENSION_VERSION = "0.1.0";
+
+export interface SkydiveStatus {
+  state: string;
+  sessionId: string | null;
+  nativeVersion: string | null;
+  interruptGeneration: number;
+  lastStop: string | null;
+  protocolErrors: readonly string[];
+  approvalMode: ApprovalMode;
+}
+
+export interface SkydiveNotification {
+  message: string;
+  level: "info" | "warning" | "error";
+}
+
+export type Notify = (notification: SkydiveNotification) => void;
+
+export interface ObserveOptions {
+  query?: string;
+  includeImage?: boolean;
+}
+
+export interface ShowHudOptions {
+  elementId?: string;
+  selector?: string;
+  label?: string;
+}
+
+export type {
+  BrowserActBase,
+  BrowserActInput,
+  BrowserObserveInput,
+  BrowserObserveResult,
+  BrowserTabsInput,
+  BrowserTabsResult,
+} from "./browser-operations";
+
+export interface SkydiveRuntimeOptions {
+  readonly browserFactory?: () => BrowserSession;
+  readonly desktopTransport?: DesktopInputTransport;
+  readonly browserProfileBaseDir?: string;
+}
+
+export interface DesktopToolRuntime {
+  listWindows(): Promise<ListWindowsData>;
+  observeWindow(hwnd: number, options?: ObserveOptions): Promise<ObservationData>;
+  showHud(options: ShowHudOptions): Promise<void>;
+  clearHud(): Promise<void>;
+}
+
+export interface SkydiveToolRuntime extends DesktopToolRuntime {
+  act(action: DesktopAction, options?: DesktopOperationOptions): Promise<void>;
+  browserTabs(input: BrowserTabsInput): Promise<BrowserTabsResult>;
+  browserObserve(input: BrowserObserveInput): Promise<BrowserObserveResult>;
+  browserAct(input: BrowserActInput): Promise<void>;
+  stopOperations(): Promise<void>;
+}
+
+function normalizeStopReason(reason: string): StopReason {
+  switch (reason) {
+    case "speech_started":
+    case "physical_takeover":
+    case "emergency_stop":
+    case "transport_closed":
+    case "user_stop":
+      return reason;
+    default:
+      return "emergency_stop";
+  }
+}
+
+function imageHash(data: string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function windowTargetDescriptor(targetId: string): TargetDescriptor {
+  return { kind: "window", targetId, openedByTask: false };
+}
+
+export class SkydiveRuntime implements SkydiveToolRuntime {
+  private session: IpcSession | null = null;
+  private nativeProcess: NativeProcess | null = null;
+  private nativeVersion: string | null = null;
+  private sessionId: string | null = null;
+  private stopping: Promise<void> | null = null;
+  private readonly targetVersions = new Map<string, number>();
+  private lastObservation: ObservationData | null = null;
+  private destination: SendDestination | null = null;
+  private approvalPrompt: ApprovalPromptUi | null = null;
+  private piSessionId: string | null = null;
+  private readonly stopController = new StopController();
+  private readonly gate: OperationGate;
+  private readonly browserOperations: BrowserOperations;
+  private readonly desktopTransport: DesktopInputTransport;
+  private readonly desktopBackend: DesktopInputBackend;
+  readonly approvals = new ApprovalController();
+
+  constructor(
+    private notify: Notify = () => {},
+    runtimeOptions: SkydiveRuntimeOptions = {},
+  ) {
+    this.gate = new OperationGate({
+      approvals: this.approvals,
+      stop: this.stopController,
+      context: (command) => this.operationExecutionContext(command),
+      verifySendPermission: (request) => this.sendPermissionAllowed(request),
+    });
+    this.browserOperations = new BrowserOperations({
+      approvals: this.approvals,
+      stopController: this.stopController,
+      gate: this.gate,
+      options: runtimeOptions,
+      destination: () => this.destination,
+      approvalPrompt: () => this.approvalPrompt,
+      piSessionId: () => this.piSessionId,
+      requestTargetApproval: (target) => this.requestTargetApproval(target),
+    });
+    this.desktopTransport =
+      runtimeOptions.desktopTransport ??
+      new IpcDesktopInputTransport(
+        () => this.session,
+        () => this.ensureSession(),
+      );
+    this.desktopBackend = new DesktopInputBackend(this.desktopTransport, () => this.gate.isStopped);
+    this.stopController.onStop((reason) => {
+      void this.desktopTransport.emergencyStop(reason);
+      void this.browserOperations.stop();
+    });
+  }
+
+  setNotify(notify: Notify): void {
+    this.notify = notify;
+  }
+
+  setDestination(destination: SendDestination | null): void {
+    this.destination = destination;
+  }
+
+  setApprovalPrompt(prompt: ApprovalPromptUi | null): void {
+    this.approvalPrompt = prompt;
+  }
+
+  get sendDestination(): SendDestination | null {
+    return this.destination;
+  }
+
+  get approvalUi(): ApprovalPromptUi | null {
+    return this.approvalPrompt;
+  }
+
+  get currentObservation(): ObservationData | null {
+    return this.lastObservation;
+  }
+
+  notifyUser(notification: SkydiveNotification): void {
+    this.notify(notification);
+  }
+
+  status(): SkydiveStatus {
+    return {
+      state: this.session?.state ?? "idle",
+      sessionId: this.sessionId,
+      nativeVersion: this.nativeVersion,
+      interruptGeneration: this.session?.currentInterruptGeneration ?? 0,
+      lastStop: this.session?.lastStop?.reason ?? null,
+      protocolErrors: this.session?.collectedProtocolErrors ?? [],
+      approvalMode: this.approvals.currentMode,
+    };
+  }
+
+  async start(): Promise<SkydiveStatus> {
+    await this.stop();
+    this.beginApprovalSession();
+    return this.launchNative();
+  }
+
+  private async launchNative(): Promise<SkydiveStatus> {
+    this.sessionId = randomUUID();
+    const native = spawnNativeProcess();
+    this.nativeProcess = native;
+    const session = new IpcSession(native.transport, {
+      sessionId: this.sessionId,
+      extensionVersion: EXTENSION_VERSION,
+      onStop: (state) => {
+        this.lastObservation = null;
+        this.targetVersions.clear();
+        this.stopController.stop(normalizeStopReason(state.reason));
+        void this.releaseNativeProcess();
+      },
+    });
+    this.session = session;
+    try {
+      const ack = await session.connect();
+      this.nativeVersion = ack.native_version;
+      this.notify({
+        message: `Skydive started (native ${ack.native_version}, protocol ${ack.protocol_version})`,
+        level: "info",
+      });
+    } catch (error) {
+      const message = errorMessage(error);
+      this.notify({ message: `Skydive failed to start: ${message}`, level: "error" });
+      await this.stop();
+    }
+    return this.status();
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopping !== null) {
+      await this.stopping;
+      return;
+    }
+    this.stopping = this.performStop();
+    try {
+      await this.stopping;
+    } finally {
+      this.stopping = null;
+    }
+  }
+
+  async ping(): Promise<boolean> {
+    const session = this.session;
+    if (session === null) {
+      this.notify({ message: "Skydive is not running", level: "warning" });
+      return false;
+    }
+    try {
+      await session.sendCommand({ commandId: randomUUID(), kind: "ping" });
+      return true;
+    } catch (error) {
+      this.notify({ message: `Skydive ping failed: ${errorMessage(error)}`, level: "error" });
+      return false;
+    }
+  }
+
+  async listWindows(): Promise<ListWindowsData> {
+    const session = await this.ensureSession();
+    const result = await session.sendCommand({ commandId: randomUUID(), kind: "list_windows" });
+    if (result.kind !== "list_windows") {
+      throw new IpcError("invalid_response", "native returned an unexpected list_windows response");
+    }
+    return result.data;
+  }
+
+  async observeWindow(hwnd: number, options: ObserveOptions = {}): Promise<ObservationData> {
+    const session = await this.ensureSession();
+    const targetId = `window:${hwnd}`;
+    const previousVersion = this.targetVersions.get(targetId) ?? 0;
+    const targetVersion = previousVersion + 1;
+    const observationId = randomUUID();
+    const approved = await this.requestTargetApproval(windowTargetDescriptor(targetId));
+    if (!approved) {
+      throw new IpcError("target_mismatch", "target change was not approved");
+    }
+    if (session.currentTarget.targetId !== targetId) {
+      session.advancePermissionGeneration();
+    }
+    session.updateTarget({ targetId, targetVersion, observationId });
+    this.lastObservation = null;
+    const params: Record<string, unknown> = { include_image: options.includeImage ?? false };
+    if (options.query !== undefined && options.query.trim().length > 0) {
+      params.query = options.query;
+    }
+    const result = await session.sendCommand({ commandId: randomUUID(), kind: "observe", params });
+    if (result.kind !== "observe") {
+      throw new IpcError("invalid_response", "native returned an unexpected observe response");
+    }
+    this.targetVersions.set(targetId, targetVersion);
+    this.lastObservation = result.data;
+    if (result.data.image?.data_base64 !== undefined && this.destination !== null) {
+      this.approvals.registerCapturedImage({
+        imageId: imageHash(result.data.image.data_base64),
+        destination: this.destination,
+      });
+    }
+    return result.data;
+  }
+
+  async showHud(options: ShowHudOptions): Promise<void> {
+    const session = await this.ensureSession();
+    const observation = this.lastObservation;
+    if (observation === null) {
+      throw new IpcError("stale_observation", "no current observation; observe a window first");
+    }
+    const target = session.currentTarget;
+    if (
+      target.targetId !== observation.target_id ||
+      target.observationId !== observation.observation_id
+    ) {
+      throw new IpcError(
+        "stale_observation",
+        "the current observation is no longer the session target",
+      );
+    }
+    if (options.elementId === undefined && options.selector === undefined) {
+      throw new IpcError("invalid_message", "elementId or selector is required");
+    }
+    const params: Record<string, unknown> = {};
+    if (options.elementId !== undefined) {
+      params.element_id = options.elementId;
+    }
+    if (options.selector !== undefined) {
+      params.selector = options.selector;
+    }
+    if (options.label !== undefined) {
+      params.label = options.label;
+    }
+    await session.sendCommand({ commandId: randomUUID(), kind: "show_hud", params });
+  }
+
+  async clearHud(): Promise<void> {
+    const session = this.session;
+    if (session === null || session.state !== "ready") {
+      return;
+    }
+    await session.sendCommand({ commandId: randomUUID(), kind: "clear_hud" });
+  }
+
+  private beginApprovalSession(): void {
+    const sessionId = this.piSessionId ?? this.sessionId ?? randomUUID();
+    this.stopController.reset();
+    this.approvals.beginSession({ sessionId });
+  }
+
+  private ensureApprovalSession(): void {
+    if (this.stopController.isStopped) {
+      return;
+    }
+    const snapshot = this.approvals.snapshot();
+    if (snapshot.sessionId === null || snapshot.stopped) {
+      this.beginApprovalSession();
+    }
+  }
+
+  private async ensureSession(): Promise<IpcSession> {
+    if (this.stopController.isStopped) {
+      throw new IpcError("stopped", "operations are stopped; run /skydive start to resume");
+    }
+    const current = this.session;
+    if (current !== null && current.state === "ready") {
+      return current;
+    }
+    this.ensureApprovalSession();
+    await this.launchNative();
+    const session = this.session;
+    if (session === null || session.state !== "ready") {
+      throw new IpcError("not_ready", "Skydive native helper is not running");
+    }
+    return session;
+  }
+
+  async resetApprovalForSessionChange(sessionId?: string): Promise<void> {
+    if (sessionId !== undefined) {
+      this.piSessionId = sessionId;
+    }
+    await this.stop();
+    this.beginApprovalSession();
+  }
+
+  filterContextMessages<T extends object>(
+    messages: readonly T[],
+  ): { readonly messages: readonly T[] } | undefined {
+    const destination = this.destination;
+    const filtered = stripDisallowedImages(messages, (data) => {
+      const imageId = imageHash(data);
+      if (destination === null) {
+        return this.approvals.isTrackedImage(imageId);
+      }
+      const decision = this.approvals.evaluateImageResend({ imageId, destination });
+      if (decision.kind === "allow") {
+        return false;
+      }
+      if (decision.kind === "deny" && decision.reason === "unknown_image") {
+        return false;
+      }
+      return true;
+    });
+    return filtered === undefined ? undefined : { messages: filtered };
+  }
+
+  async act(action: DesktopAction, options: DesktopOperationOptions = {}): Promise<void> {
+    const observation = this.lastObservation;
+    if (observation === null) {
+      throw new IpcError("stale_observation", "no current observation; observe a window first");
+    }
+    const session = await this.ensureSession();
+    const target = session.currentTarget;
+    if (
+      target.targetId !== observation.target_id ||
+      target.observationId !== observation.observation_id
+    ) {
+      throw new IpcError(
+        "stale_observation",
+        "the current observation is no longer the session target",
+      );
+    }
+    const expectation = operationExpectationFromSession(session, this.stopController);
+    if (expectation === null) {
+      throw new IpcError("not_ready", "Skydive native helper is not ready");
+    }
+    const request = desktopOperationRequest(action, observation, options);
+    const resolved = await resolveOperationGrant(
+      this.approvals,
+      this.approvalPrompt,
+      this.destination,
+      request,
+    );
+    if (resolved.kind === "deny") {
+      throw new IpcError("operation_denied", resolved.reason);
+    }
+    const result = await this.gate.submit(
+      {
+        operationId: randomUUID(),
+        request,
+        expectation,
+        action,
+        ...(resolved.grant === undefined ? {} : { grant: resolved.grant }),
+      },
+      this.desktopBackend,
+    );
+    throwOnOperationResult(result);
+  }
+
+  private sendPermissionAllowed(request: OperationRequest): boolean {
+    const destination = this.destination;
+    if (destination === null) {
+      return true;
+    }
+    return this.approvals.evaluateSend({ destination, target: request.target }).kind === "allow";
+  }
+
+  private operationExecutionContext(command: OperationCommand<unknown>): ExecutionContext {
+    if (command.request.target.kind === "tab") {
+      return {
+        sessionId: this.piSessionId ?? "browser-session",
+        targetId: command.request.target.targetId,
+        targetVersion: 1,
+        observationId: "browser",
+        permissionGeneration: this.approvals.currentGeneration,
+        interruptGeneration: this.stopController.interruptGeneration,
+        stopped: this.stopController.isStopped || this.approvals.snapshot().stopped,
+      };
+    }
+    return executionContextFromSession(this.session, this.stopController);
+  }
+
+  async browserTabs(input: BrowserTabsInput): Promise<BrowserTabsResult> {
+    return this.browserOperations.browserTabs(input);
+  }
+
+  async browserObserve(input: BrowserObserveInput): Promise<BrowserObserveResult> {
+    return this.browserOperations.browserObserve(input);
+  }
+
+  async browserAct(input: BrowserActInput): Promise<void> {
+    return this.browserOperations.browserAct(input);
+  }
+
+  async stopOperations(): Promise<void> {
+    this.stopController.stop("emergency_stop");
+    this.approvals.stop();
+    await this.desktopTransport.emergencyStop("emergency_stop");
+    await this.browserOperations.stop();
+  }
+
+  private async requestTargetApproval(target: TargetDescriptor): Promise<boolean> {
+    const request: OperationRequest = {
+      kind: "normal",
+      target,
+      origin: "user",
+      withinRequestScope: true,
+      draft: false,
+      guidanceOnly: false,
+    };
+    const decision = this.approvals.evaluateOperation(request);
+    if (decision.kind === "deny") {
+      return false;
+    }
+    if (decision.kind !== "allow") {
+      if (this.approvalPrompt === null) {
+        return false;
+      }
+      const outcome = await promptOperationApproval(this.approvalPrompt, this.approvals, request);
+      if (outcome.kind !== "granted") {
+        return false;
+      }
+      if (!this.approvals.authorizeOperation(request, outcome.grant)) {
+        return false;
+      }
+    }
+    const destination = this.destination;
+    if (destination === null) {
+      return true;
+    }
+    const sendDecision = this.approvals.evaluateSend({ destination, target });
+    if (sendDecision.kind === "allow") {
+      return true;
+    }
+    if (sendDecision.kind === "deny") {
+      return false;
+    }
+    if (this.approvalPrompt === null) {
+      return false;
+    }
+    const sendOutcome = await promptSendPermission(this.approvalPrompt, this.approvals, {
+      destination,
+      target,
+    });
+    return sendOutcome.kind === "granted";
+  }
+
+  private async performStop(): Promise<void> {
+    const session = this.session;
+    if (session !== null && session.state === "ready") {
+      try {
+        await session.sendCommand({ commandId: randomUUID(), kind: "shutdown" });
+      } catch {
+        // The helper may already be gone; process cleanup below still runs.
+      }
+    }
+    session?.stop("extension_stop");
+    this.session = null;
+    this.lastObservation = null;
+    this.targetVersions.clear();
+    this.stopController.stop("user_stop");
+    this.approvals.stop();
+    await this.browserOperations.stop();
+    await this.releaseNativeProcess();
+  }
+
+  private async releaseNativeProcess(): Promise<void> {
+    const native = this.nativeProcess;
+    this.nativeProcess = null;
+    if (native === null) {
+      return;
+    }
+    await terminateProcess(native.child);
+  }
+}
