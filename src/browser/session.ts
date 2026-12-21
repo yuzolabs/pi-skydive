@@ -1,4 +1,4 @@
-import { createDedicatedProfile } from "./profile";
+import { commonSharedBrowserRoots, createDedicatedProfile } from "./profile";
 import { type RetryOptions, StopController, StopRequestedError, withRetry } from "./stop";
 import { evaluateLocalTarget } from "./targets";
 import type {
@@ -9,6 +9,7 @@ import type {
   BrowserState,
   DownloadRecord,
   FileUploadRequest,
+  FormField,
   FormFillRequest,
   PageSnapshot,
   TabInfo,
@@ -17,10 +18,12 @@ import type {
 export interface BrowserDriver {
   launch(profile: BrowserProfile): Promise<void>;
   close(): Promise<void>;
+  setNavigationGuard(guard: (url: string) => boolean): Promise<void>;
   listTabs(): Promise<TabInfo[]>;
   openTab(url: string, options: { readonly openedByTask: boolean }): Promise<TabInfo>;
   closeTab(tabId: string): Promise<void>;
   snapshot(tabId: string): Promise<PageSnapshot>;
+  listFields(tabId: string): Promise<FormField[]>;
   fillField(request: FormFillRequest): Promise<void>;
   uploadFile(request: FileUploadRequest): Promise<void>;
   listDownloads(): Promise<DownloadRecord[]>;
@@ -43,9 +46,19 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolveDelay) => {
-    setTimeout(resolveDelay, ms);
+function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  return new Promise((resolveRace) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolveRace();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    promise.then(finish, finish);
   });
 }
 
@@ -61,7 +74,7 @@ export class BrowserSession {
   constructor(private readonly options: BrowserSessionOptions) {
     this.inputEnabled = options.inputEnabled ?? false;
     this.retryOptions = options.retry ?? { attempts: 1, delayMs: 0 };
-    this.sharedBrowserRoots = options.sharedBrowserRoots ?? [];
+    this.sharedBrowserRoots = options.sharedBrowserRoots ?? commonSharedBrowserRoots();
     this.stopTimeoutMs = options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
   }
 
@@ -96,6 +109,9 @@ export class BrowserSession {
     this.stopController = new StopController();
     try {
       await this.options.driver.launch(created.profile);
+      await this.options.driver.setNavigationGuard(
+        (url) => evaluateLocalTarget(url).kind === "allow",
+      );
     } catch (error) {
       this.profile = null;
       this.state = "idle";
@@ -112,7 +128,7 @@ export class BrowserSession {
     this.stopController.stop();
     this.state = "stopped";
     const close = this.options.driver.close().catch(() => undefined);
-    await Promise.race([close, delay(this.stopTimeoutMs)]);
+    await raceWithTimeout(close, this.stopTimeoutMs);
     this.profile = null;
   }
 
@@ -143,6 +159,11 @@ export class BrowserSession {
         this.stopController,
         this.retryOptions,
       );
+      const finalTarget = evaluateLocalTarget(tab.url);
+      if (finalTarget.kind === "deny") {
+        await this.options.driver.closeTab(tab.tabId).catch(() => undefined);
+        return this.blocked(finalTarget.reason);
+      }
       return { kind: "ok", value: tab };
     } catch (error) {
       return this.retryBlocked(error);
@@ -174,10 +195,34 @@ export class BrowserSession {
     }
   }
 
+  async listFields(tabId: string): Promise<BrowserResult<readonly FormField[]>> {
+    const reason = this.runningBlock();
+    if (reason !== null) {
+      return this.blocked(reason);
+    }
+    const tab = await this.findTab(tabId);
+    if (tab === null) {
+      return this.blocked("tab_not_found");
+    }
+    const target = evaluateLocalTarget(tab.url);
+    if (target.kind === "deny") {
+      return this.blocked(target.reason);
+    }
+    try {
+      return { kind: "ok", value: await this.options.driver.listFields(tabId) };
+    } catch (error) {
+      return this.blocked("operation_failed", errorMessage(error));
+    }
+  }
+
   async fillField(request: FormFillRequest): Promise<BrowserOutcome> {
     const gate = await this.inputGate(request.tabId);
     if (gate !== null) {
       return gate;
+    }
+    const stopped = this.runningBlock();
+    if (stopped !== null) {
+      return this.blocked(stopped);
     }
     try {
       await this.options.driver.fillField(request);
@@ -191,6 +236,10 @@ export class BrowserSession {
     const gate = await this.inputGate(request.tabId);
     if (gate !== null) {
       return gate;
+    }
+    const stopped = this.runningBlock();
+    if (stopped !== null) {
+      return this.blocked(stopped);
     }
     try {
       await this.options.driver.uploadFile(request);
@@ -253,6 +302,10 @@ export class BrowserSession {
       tab = await this.findTab(tabId);
     } catch (error) {
       return this.blocked("operation_failed", errorMessage(error));
+    }
+    const stopped = this.runningBlock();
+    if (stopped !== null) {
+      return this.blocked(stopped);
     }
     if (tab === null) {
       return this.blocked("tab_not_found");

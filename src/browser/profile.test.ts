@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -54,6 +55,26 @@ describe("dedicated browser profile", () => {
     expect(isWithinDirectory(baseDir, join(baseDir, "default"))).toBe(true);
     expect(isWithinDirectory(baseDir, baseDir)).toBe(true);
     expect(isWithinDirectory(baseDir, `${baseDir}-other`)).toBe(false);
+  });
+
+  test("resolves directory links when checking isolation", () => {
+    const root = mkdtempSync(join(tmpdir(), "skydive-profile-link-"));
+    const shared = join(root, "shared");
+    const link = join(root, "link");
+    mkdirSync(shared, { recursive: true });
+    try {
+      symlinkSync(shared, link, process.platform === "win32" ? "junction" : "dir");
+      expect(isWithinDirectory(link, join(shared, "child"))).toBe(true);
+      expect(
+        createDedicatedProfile({
+          baseDir: link,
+          profileId: "default",
+          sharedBrowserRoots: [shared],
+        }),
+      ).toEqual({ kind: "denied", reason: "shared_browser_profile_forbidden" });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("lists common shared browser roots from the environment", () => {

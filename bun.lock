@@ -6,6 +6,7 @@
       "name": "my-repository-template",
       "dependencies": {
         "pi-skydive-win32-x64": "0.1.0",
+        "playwright-core": "1.66.0",
       },
       "devDependencies": {
         "@biomejs/biome": "^2.6.11",
@@ -22,6 +23,10 @@
         "@earendil-works/pi-coding-agent": "*",
         "typebox": "*",
       },
+    },
+    "packages/browser-win32-x64": {
+      "name": "pi-skydive-browser-win32-x64",
+      "version": "0.1.0",
     },
     "packages/voice-piper-en": {
       "name": "pi-skydive-voice-piper-en",
@@ -813,6 +818,8 @@
 
     "path-to-glob-pattern": ["path-to-glob-pattern@2.0.1", "", {}, "sha512-tmciSlVyHnX0LC86+zSr+0LURw9rDPw8ilhXcmTpVUOnI6OsKdCzXQs5fTG10Bjz26IBdnKL3XIaP+QvGsk5YQ=="],
 
+    "pi-skydive-browser-win32-x64": ["pi-skydive-browser-win32-x64@workspace:packages/browser-win32-x64"],
+
     "pi-skydive-voice-piper-en": ["pi-skydive-voice-piper-en@workspace:packages/voice-piper-en"],
 
     "pi-skydive-voice-piper-plus": ["pi-skydive-voice-piper-plus@workspace:packages/voice-piper-plus"],
@@ -824,6 +831,8 @@
     "pi-skydive-win32-x64": ["pi-skydive-win32-x64@workspace:packages/win32-x64"],
 
     "picomatch": ["picomatch@2.3.1", "", {}, "sha512-JU3teHTNjmE2VCGFzuY8EXzCDVwEqB2a8fsIvwaStHhAWJEeVd1o1QD80CU6+ZdEXXSLbSsuLwJjkCBWqRQUVA=="],
+
+    "playwright-core": ["playwright-core@1.66.0", "", { "bin": { "playwright-core": "cli.js" } }, "sha512-VjAtmvoI0E5oNYeas7l4sVNybr2Q0fW67YLQGdXQgYvG4YV2DivtSDRaKnVuJuRYhqE6lBs/Mbq7B0FELupSjA=="],
 
     "possible-typed-array-names": ["possible-typed-array-names@1.1.0", "", {}, "sha512-/+5VFTchJDoVj3bhoqi6UeymcD00DAwb1nJwamzPvHEszJ4FpF6SNNbUbOS8yI56qHzdV8eK0qEfOSiodkTdxg=="],
 

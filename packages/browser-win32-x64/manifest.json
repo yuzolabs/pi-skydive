@@ -5,8 +5,8 @@
     "version": "0.1.0"
   },
   "playwright_core": {
-    "version": "1.66.1",
-    "source": "https://github.com/microsoft/playwright/tree/v1.66.1/packages/playwright-core",
+    "version": "1.66.0",
+    "source": "https://github.com/microsoft/playwright/tree/v1.66.0/packages/playwright-core",
     "license": "Apache-2.0",
     "redistribution": "pending_confirmation"
   },

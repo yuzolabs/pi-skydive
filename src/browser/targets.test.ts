@@ -37,4 +37,16 @@ describe("local browser target policy", () => {
     expect(evaluateLocalTarget("not a url")).toEqual({ kind: "deny", reason: "invalid_url" });
     expect(isLocalTarget("data:text/html,hi")).toBe(false);
   });
+
+  test("rejects remote hosts and UNC paths on file urls", () => {
+    expect(evaluateLocalTarget("file://evil.example.com/share/page.html")).toEqual({
+      kind: "deny",
+      reason: "external_target_not_allowed",
+    });
+    expect(evaluateLocalTarget("file:////server/share/page.html")).toEqual({
+      kind: "deny",
+      reason: "external_target_not_allowed",
+    });
+    expect(evaluateLocalTarget("file:///C:/temp/page.html").kind).toBe("allow");
+  });
 });

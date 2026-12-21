@@ -1,4 +1,4 @@
-export const PLAYWRIGHT_CORE_VERSION = "1.66.1";
+export const PLAYWRIGHT_CORE_VERSION = "1.66.0";
 export const CHROMIUM_CANDIDATE = "ungoogled-chromium 159.0.8154.58-1.1";
 
 export class BrowserDependencyError extends Error {

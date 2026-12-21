@@ -1,0 +1,9 @@
+{
+  "name": "pi-skydive-browser-win32-x64",
+  "version": "0.1.0",
+  "description": "Browser runtime compatibility manifest for pi-skydive",
+  "private": true,
+  "type": "module",
+  "files": ["manifest.json", "NOTICE.md"],
+  "license": "MIT"
+}

@@ -15,6 +15,9 @@ export function evaluateLocalTarget(rawUrl: string): LocalTargetDecision {
     return { kind: "deny", reason: "invalid_url" };
   }
   if (url.protocol === "file:") {
+    if (url.hostname !== "" || url.pathname.startsWith("//")) {
+      return { kind: "deny", reason: "external_target_not_allowed" };
+    }
     return { kind: "allow", url: url.toString() };
   }
   if (url.protocol === "about:" && url.pathname === "blank") {

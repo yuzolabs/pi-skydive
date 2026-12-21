@@ -1,5 +1,6 @@
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { BrowserProfile } from "./types";
 
 const PROFILE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -15,8 +16,21 @@ export type CookieImportDecision =
   | { readonly kind: "allow" }
   | { readonly kind: "denied"; readonly reason: "cookie_copy_forbidden" };
 
-function normalizeForComparison(path: string): string {
+function realPath(path: string): string {
   const resolved = resolve(path);
+  try {
+    return realpathSync.native(resolved);
+  } catch {
+    const parent = dirname(resolved);
+    if (parent === resolved) {
+      return resolved;
+    }
+    return join(realPath(parent), basename(resolved));
+  }
+}
+
+function normalizeForComparison(path: string): string {
+  const resolved = realPath(path);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
@@ -38,7 +52,7 @@ export function createDedicatedProfile(input: {
   if (!PROFILE_ID_PATTERN.test(input.profileId)) {
     return { kind: "denied", reason: "invalid_profile_id" };
   }
-  const dedicatedRoot = resolve(input.baseDir);
+  const dedicatedRoot = realPath(input.baseDir);
   const directory = resolve(dedicatedRoot, input.profileId);
   if (directory === dedicatedRoot || !isWithinDirectory(dedicatedRoot, directory)) {
     return { kind: "denied", reason: "profile_outside_dedicated_root" };

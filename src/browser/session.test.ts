@@ -6,6 +6,7 @@ import type {
   BrowserProfile,
   DownloadRecord,
   FileUploadRequest,
+  FormField,
   FormFillRequest,
   PageSnapshot,
   TabInfo,
@@ -44,6 +45,10 @@ class FakeDriver implements BrowserDriver {
   launchError: Error | null = null;
   openTabError: Error | null = null;
   openTabFailuresRemaining = 0;
+  openTabRedirectUrl: string | null = null;
+  listTabsDelayMs = 0;
+  guard: ((url: string) => boolean) | null = null;
+  fields: FormField[] = [];
 
   async launch(profile: BrowserProfile): Promise<void> {
     this.calls.push("launch");
@@ -60,7 +65,22 @@ class FakeDriver implements BrowserDriver {
 
   async listTabs(): Promise<TabInfo[]> {
     this.calls.push("listTabs");
+    if (this.listTabsDelayMs > 0) {
+      await new Promise((resolveDelay) => {
+        setTimeout(resolveDelay, this.listTabsDelayMs);
+      });
+    }
     return this.tabs;
+  }
+
+  async setNavigationGuard(guard: (url: string) => boolean): Promise<void> {
+    this.calls.push("setNavigationGuard");
+    this.guard = guard;
+  }
+
+  async listFields(tabId: string): Promise<FormField[]> {
+    this.calls.push(`listFields:${tabId}`);
+    return this.fields;
   }
 
   async openTab(url: string, options: { readonly openedByTask: boolean }): Promise<TabInfo> {
@@ -68,6 +88,15 @@ class FakeDriver implements BrowserDriver {
     if (this.openTabFailuresRemaining > 0) {
       this.openTabFailuresRemaining -= 1;
       throw this.openTabError ?? new Error("openTab failed");
+    }
+    if (this.openTabRedirectUrl !== null) {
+      const redirected = makeTab({
+        tabId: `tab-${this.tabs.length + 1}`,
+        url: this.openTabRedirectUrl,
+        openedByTask: options.openedByTask,
+      });
+      this.tabs.push(redirected);
+      return redirected;
     }
     const tab = makeTab({
       tabId: `tab-${this.tabs.length + 1}`,
@@ -299,5 +328,61 @@ describe("BrowserSession", () => {
     const result = await session.openLocalTab("http://localhost:3000/");
     expect(result.kind).toBe("ok");
     expect(driver.calls.filter((call) => call.startsWith("openTab"))).toHaveLength(3);
+  });
+
+  test("closes a tab that redirects to an external target", async () => {
+    const driver = new FakeDriver();
+    driver.openTabRedirectUrl = "https://example.com/";
+    const session = createSession(driver);
+    await session.start();
+    expect(await session.openLocalTab("http://localhost:3000/redirect")).toEqual({
+      kind: "blocked",
+      reason: "external_target_not_allowed",
+    });
+    expect(driver.calls.some((call) => call.startsWith("closeTab:"))).toBe(true);
+  });
+
+  test("installs a local-only navigation guard", async () => {
+    const driver = new FakeDriver();
+    const session = createSession(driver);
+    await session.start();
+    expect(driver.guard?.("http://localhost:3000/")).toBe(true);
+    expect(driver.guard?.("https://example.com/")).toBe(false);
+    expect(driver.guard?.("file://evil.example.com/share/page.html")).toBe(false);
+  });
+
+  test("lists form fields for a local tab and rejects an external tab", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [
+      makeTab({ tabId: "local" }),
+      makeTab({ tabId: "external", url: "https://example.com/" }),
+    ];
+    driver.fields = [{ fieldId: "skydive-field-1", label: "Name", type: "text", required: true }];
+    const session = createSession(driver);
+    await session.start();
+    const listed = await session.listFields("local");
+    expect(listed.kind).toBe("ok");
+    if (listed.kind === "ok") {
+      expect(listed.value).toHaveLength(1);
+    }
+    expect(await session.listFields("external")).toEqual({
+      kind: "blocked",
+      reason: "external_target_not_allowed",
+    });
+  });
+
+  test("does not run input when stop fires during the tab lookup", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    driver.listTabsDelayMs = 50;
+    const session = createSession(driver, { inputEnabled: true });
+    await session.start();
+    const pending = session.fillField({ tabId: "tab-1", fieldId: "name", value: "x" });
+    await new Promise((resolveDelay) => {
+      setTimeout(resolveDelay, 10);
+    });
+    await session.stop();
+    expect(await pending).toEqual({ kind: "blocked", reason: "stopped" });
+    expect(driver.filled).toHaveLength(0);
   });
 });

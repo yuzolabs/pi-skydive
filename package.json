@@ -40,6 +40,7 @@
     "lint:md": "markdownlint-cli2 \"**/*.md\"",
     "lint:docs": "textlint README.md AGENTS.md \"docs/**/*.md\"",
     "test": "uv run --no-project --with pyyaml==6.0.3 python -B -m unittest discover -s .github/tests",
+    "verify:browser": "bun scripts/verify-browser.ts",
     "verify:desktop-hud": "bun scripts/verify-desktop-hud.ts",
     "verify:integrity": "bun scripts/verify-integrity.ts",
     "verify:install-routes": "bun scripts/verify-install-routes.ts",
@@ -50,7 +51,8 @@
   },
   "trustedDependencies": [],
   "dependencies": {
-    "pi-skydive-win32-x64": "0.1.0"
+    "pi-skydive-win32-x64": "0.1.0",
+    "playwright-core": "1.66.0"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
