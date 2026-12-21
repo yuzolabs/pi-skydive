@@ -168,4 +168,78 @@ describe("SkydiveRuntime voice interruption", () => {
     await harness.runtime.stopOperations();
     expect(() => harness.runtime.startVoiceSession()).toThrow(/stopped/);
   });
+
+  test("a failed reobservation keeps operations paused", async () => {
+    const transport: DesktopInputTransport = {
+      async execute() {},
+      async emergencyStop() {},
+      async interrupt() {
+        return undefined;
+      },
+      async resume() {},
+    };
+    const runtime = new SkydiveRuntime(() => {}, {
+      desktopTransport: transport,
+      reobserveWindow: async () => {
+        throw new Error("observe failed");
+      },
+    });
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    (runtime as unknown as { lastObservation: unknown }).lastObservation = {
+      window: { hwnd: 10 },
+    };
+    runtime.startVoiceSession();
+    runtime.notifyVoiceExecuting();
+    const started = await runtime.handleVoiceSpeechStarted();
+    const outcome = await runtime.handleVoiceSpeechFinal({
+      text: "違う、左のボタン",
+      generation: started.generation,
+    });
+    expect(outcome).toMatchObject({ kind: "correction", reobserved: false });
+    expect(runtime.voiceState).toBe("paused");
+    const stopController = (runtime as unknown as { stopController: StopController })
+      .stopController;
+    expect(stopController.isInterrupted).toBe(true);
+  });
+
+  test("a new speech start during reobservation is not overridden", async () => {
+    const transport: DesktopInputTransport = {
+      async execute() {},
+      async emergencyStop() {},
+      async interrupt() {
+        return undefined;
+      },
+      async resume() {},
+    };
+    const release: { fn: (() => void) | null } = { fn: null };
+    const runtime = new SkydiveRuntime(() => {}, {
+      desktopTransport: transport,
+      reobserveWindow: async () => {
+        await new Promise<void>((resolve) => {
+          release.fn = resolve;
+        });
+      },
+    });
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    (runtime as unknown as { lastObservation: unknown }).lastObservation = {
+      window: { hwnd: 10 },
+    };
+    runtime.startVoiceSession();
+    runtime.notifyVoiceExecuting();
+    const started = await runtime.handleVoiceSpeechStarted();
+    const pending = runtime.handleVoiceSpeechFinal({
+      text: "違う、左のボタン",
+      generation: started.generation,
+    });
+    await runtime.handleVoiceSpeechStarted();
+    expect(runtime.voiceState).toBe("interrupted");
+    const stopController = (runtime as unknown as { stopController: StopController })
+      .stopController;
+    expect(stopController.isInterrupted).toBe(true);
+    release.fn?.();
+    const outcome = await pending;
+    expect(outcome.reobserved).toBe(false);
+    expect(runtime.voiceState).toBe("interrupted");
+    expect(stopController.isInterrupted).toBe(true);
+  });
 });

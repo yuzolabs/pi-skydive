@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -45,6 +47,7 @@ pub struct NativeSession {
     seen_commands: HashSet<String>,
     stopped: bool,
     paused: bool,
+    interrupt_counter: Arc<AtomicU64>,
     observations: ObservationStore,
     hud: HudService,
 }
@@ -66,6 +69,7 @@ impl NativeSession {
             seen_commands: HashSet::new(),
             stopped: false,
             paused: false,
+            interrupt_counter: Arc::new(AtomicU64::new(0)),
             observations: ObservationStore::new(),
             hud: HudService::new(),
         }
@@ -150,7 +154,6 @@ impl NativeSession {
             }
         };
         let is_emergency_stop = string_field(&object, "kind") == Some("emergency_stop");
-        let is_interrupt = string_field(&object, "kind") == Some("interrupt");
         let responses = match string_field(&object, "type") {
             Some("hello") => self.handle_hello(&object),
             Some("command") => self.handle_command(&object),
@@ -162,9 +165,6 @@ impl NativeSession {
         };
         if is_emergency_stop {
             let _ = input::take_emergency_stop();
-        }
-        if is_interrupt {
-            let _ = input::take_interrupt();
         }
         responses
     }
@@ -281,6 +281,7 @@ impl NativeSession {
             if !self.stopped {
                 self.interrupt_generation += 1;
                 self.paused = true;
+                self.interrupt_counter.fetch_add(1, Ordering::SeqCst);
                 let _ = self.hud.clear();
                 input::release_pressed();
             }
@@ -623,7 +624,16 @@ impl NativeSession {
                         return vec![self.error_response(&command_id, "invalid_message", &message)];
                     }
                 };
-                match input::execute_action(&action, Some(&current), hwnd, current.window.bounds) {
+                let start_counter = self.interrupt_counter.load(Ordering::SeqCst);
+                let counter = Arc::clone(&self.interrupt_counter);
+                let should_stop = move || counter.load(Ordering::SeqCst) != start_counter;
+                match input::execute_action(
+                    &action,
+                    Some(&current),
+                    hwnd,
+                    current.window.bounds,
+                    &should_stop,
+                ) {
                     Ok(()) => {
                         if let Some(transition) = target_transition {
                             self.commit_target(transition, permission_generation);
@@ -767,6 +777,8 @@ fn integer_field(object: &JsonObject, key: &str) -> Option<i64> {
 
 pub fn run_stdio() -> std::io::Result<()> {
     let (sender, receiver) = mpsc::channel::<String>();
+    let interrupt_counter = Arc::new(AtomicU64::new(0));
+    let reader_counter = Arc::clone(&interrupt_counter);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let reader = stdin.lock();
@@ -780,7 +792,7 @@ pub fn run_stdio() -> std::io::Result<()> {
                         input::request_emergency_stop();
                     }
                     if kind.as_deref() == Some("interrupt") {
-                        input::request_interrupt();
+                        reader_counter.fetch_add(1, Ordering::SeqCst);
                     }
                     if sender.send(line).is_err() {
                         break;
@@ -792,6 +804,7 @@ pub fn run_stdio() -> std::io::Result<()> {
     });
     let mut stdout = std::io::stdout();
     let mut session = NativeSession::new();
+    session.interrupt_counter = interrupt_counter;
     loop {
         let trimmed = match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(line) => Some(line.trim_end_matches(['\r', '\n']).to_string()),

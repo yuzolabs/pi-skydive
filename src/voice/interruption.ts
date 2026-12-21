@@ -225,6 +225,12 @@ export class VoiceInterruptionController {
     return { kind: "ignored_inactive", generation };
   }
 
+  correctionFailed(): void {
+    if (this.stateValue === "reobserving") {
+      this.stateValue = "paused";
+    }
+  }
+
   instructionValidated(): void {
     if (this.stateValue === "reobserving") {
       this.stateValue = "executing";

@@ -285,8 +285,10 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     if (outcome.kind !== "correction") {
       return outcome;
     }
+    const generation = outcome.generation;
     const hwnd = this.interruptedTargetHwnd;
     const browserTabId = this.interruptedBrowserTabId;
+    const hasTarget = hwnd !== null || browserTabId !== null;
     let reobserved = false;
     if (hwnd !== null) {
       try {
@@ -299,13 +301,24 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
       this.stopController.resume();
       await this.desktopTransport.resume();
       reobserved = await this.browserOperations.reobserveTab(browserTabId);
-      if (!reobserved) {
+      if (reobserved) {
         this.stopController.interrupt("speech_started");
       }
     }
-    if (reobserved) {
-      this.stopController.resume();
-      await this.desktopTransport.resume();
+    if (generation !== this.voiceGeneration || this.stopController.isStopped) {
+      return { ...outcome, reobserved: false };
+    }
+    if (hasTarget && !reobserved) {
+      if (!this.stopController.isInterrupted) {
+        this.stopController.interrupt("speech_started");
+      }
+      this.voiceController.correctionFailed();
+      return { ...outcome, reobserved: false };
+    }
+    this.stopController.resume();
+    await this.desktopTransport.resume();
+    if (generation !== this.voiceGeneration || this.stopController.isStopped) {
+      return { ...outcome, reobserved: false };
     }
     return { ...outcome, reobserved };
   }
