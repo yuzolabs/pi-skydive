@@ -618,23 +618,30 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
       this.voiceController.correctionFailed();
       return { ...outcome, reobserved: false };
     }
+    const handler = this.voiceInstructionHandler;
+    if (handler !== null) {
+      const accepted = handler(outcome.text, generation);
+      if (generation !== this.voiceGeneration || this.stopController.isStopped) {
+        return { ...outcome, reobserved: false };
+      }
+      if (!accepted) {
+        if (!this.stopController.isInterrupted) {
+          this.stopController.interrupt("speech_started");
+        }
+        this.voiceController.correctionFailed();
+        return { ...outcome, reobserved };
+      }
+    }
     this.stopController.resume();
     await this.desktopTransport.resume();
     if (generation !== this.voiceGeneration || this.stopController.isStopped) {
+      if (!this.stopController.isStopped && generation !== this.voiceGeneration) {
+        this.stopController.interrupt("speech_started");
+      }
       return { ...outcome, reobserved: false };
     }
-    const handler = this.voiceInstructionHandler;
-    if (handler === null) {
-      return { ...outcome, reobserved };
-    }
-    if (!reobserved) {
-      this.stopController.resume();
-      await this.desktopTransport.resume();
-    }
-    if (handler(outcome.text, outcome.generation)) {
+    if (handler !== null) {
       this.voiceController.instructionValidated();
-    } else {
-      this.voiceController.resume();
     }
     return { ...outcome, reobserved };
   }

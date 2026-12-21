@@ -65,7 +65,7 @@ export function registerExtension(
       });
       return false;
     }
-    pi.sendUserMessage(instruction, { expandPromptTemplates: false });
+    pi.sendUserMessage(instruction, { deliverAs: "steer", expandPromptTemplates: false });
     return true;
   });
   pi.registerCommand("skydive", {

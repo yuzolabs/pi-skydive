@@ -258,6 +258,34 @@ describe("/skydive voice commands", () => {
     expect(runtime.voiceState).toBe("executing");
   });
 
+  test("a rejected correction keeps operations paused", async () => {
+    const reobserved: number[] = [];
+    const runtime = new SkydiveRuntime(() => {}, {
+      desktopTransport: createTransport(),
+      reobserveWindow: async (hwnd) => {
+        reobserved.push(hwnd);
+      },
+    });
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    (runtime as unknown as { lastObservation: unknown }).lastObservation = {
+      window: { hwnd: 10 },
+    };
+    runtime.setVoiceInstructionHandler(() => false);
+    runtime.startVoiceSession();
+    runtime.notifyVoiceExecuting();
+    const started = await runtime.handleVoiceSpeechStarted();
+    const outcome = await runtime.handleVoiceSpeechFinal({
+      text: "違う、左のボタン",
+      generation: started.generation,
+    });
+    expect(outcome.reobserved).toBe(true);
+    expect(reobserved).toEqual([10]);
+    expect(runtime.voiceState).toBe("paused");
+    const stopController = (runtime as unknown as { stopController: { isInterrupted: boolean } })
+      .stopController;
+    expect(stopController.isInterrupted).toBe(true);
+  });
+
   test("rejects an unknown voice device without stopping capture", async () => {
     const { state, notifications, runtime } = await setup();
     await handleSkydiveCommand("voice start", runtime);
