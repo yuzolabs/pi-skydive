@@ -579,32 +579,40 @@ export class SkydiveRuntime implements DesktopToolRuntime {
       guidanceOnly: false,
     };
     const decision = this.approvals.evaluateOperation(request);
-    if (decision.kind === "allow") {
+    if (decision.kind === "deny") {
+      return false;
+    }
+    if (decision.kind !== "allow") {
+      if (this.approvalPrompt === null) {
+        return false;
+      }
+      const outcome = await promptOperationApproval(this.approvalPrompt, this.approvals, request);
+      if (outcome.kind !== "granted") {
+        return false;
+      }
+      if (!this.approvals.authorizeOperation(request, outcome.grant)) {
+        return false;
+      }
+    }
+    const destination = this.destination;
+    if (destination === null) {
       return true;
     }
-    if (decision.kind !== "require_reconfirmation") {
+    const sendDecision = this.approvals.evaluateSend({ destination, target });
+    if (sendDecision.kind === "allow") {
+      return true;
+    }
+    if (sendDecision.kind === "deny") {
       return false;
     }
     if (this.approvalPrompt === null) {
       return false;
     }
-    const outcome = await promptOperationApproval(this.approvalPrompt, this.approvals, request);
-    if (outcome.kind !== "granted") {
-      return false;
-    }
-    if (!this.approvals.authorizeOperation(request, outcome.grant)) {
-      return false;
-    }
-    if (decision.requiresSendPermission && this.destination !== null) {
-      const sendOutcome = await promptSendPermission(this.approvalPrompt, this.approvals, {
-        destination: this.destination,
-        target,
-      });
-      if (sendOutcome.kind !== "granted") {
-        return false;
-      }
-    }
-    return true;
+    const sendOutcome = await promptSendPermission(this.approvalPrompt, this.approvals, {
+      destination,
+      target,
+    });
+    return sendOutcome.kind === "granted";
   }
 
   private async performStop(): Promise<void> {

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { TargetDescriptor } from "../approval/types";
 import type { ObservationData } from "../ipc/protocol";
 import {
   createDesktopToolSpecs,
@@ -65,6 +66,15 @@ function createStubRuntime(): StubRuntime {
     },
   };
   return { runtime, calls };
+}
+
+function requestTargetApproval(
+  runtime: SkydiveRuntime,
+  target: TargetDescriptor,
+): Promise<boolean> {
+  return (
+    runtime as unknown as { requestTargetApproval(target: TargetDescriptor): Promise<boolean> }
+  ).requestTargetApproval(target);
 }
 
 describe("desktop tool specs", () => {
@@ -185,6 +195,55 @@ describe("SkydiveRuntime approval wiring", () => {
     expect(runtime.approvals.snapshot().sessionId).toBe("pi-session-2");
     expect(runtime.approvals.currentMode).toBe("final");
     expect(runtime.approvals.snapshot().sendPermission).toBeNull();
+  });
+
+  test("asks for send permission again when the destination changes", async () => {
+    const runtime = new SkydiveRuntime();
+    const target: TargetDescriptor = { kind: "window", targetId: "window:10", openedByTask: false };
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    runtime.setDestination({ providerId: "openai", modelId: "gpt-1" });
+    const prompts: string[] = [];
+    runtime.setApprovalPrompt({
+      async confirm(title) {
+        prompts.push(title);
+        return true;
+      },
+      async select() {
+        return undefined;
+      },
+    });
+    expect(await requestTargetApproval(runtime, target)).toBe(true);
+    expect(prompts).toEqual(["操作の承認", "送信許可"]);
+    prompts.length = 0;
+    runtime.setDestination({ providerId: "anthropic", modelId: "claude-1" });
+    expect(await requestTargetApproval(runtime, target)).toBe(true);
+    expect(prompts).toEqual(["送信許可"]);
+  });
+
+  test("asks for send permission again after it was declined", async () => {
+    const runtime = new SkydiveRuntime();
+    const target: TargetDescriptor = { kind: "window", targetId: "window:10", openedByTask: false };
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    const destination = { providerId: "openai", modelId: "gpt-1" };
+    runtime.setDestination(destination);
+    let allowSend = false;
+    const prompts: string[] = [];
+    runtime.setApprovalPrompt({
+      async confirm(title) {
+        prompts.push(title);
+        return title !== "送信許可" || allowSend;
+      },
+      async select() {
+        return undefined;
+      },
+    });
+    expect(await requestTargetApproval(runtime, target)).toBe(false);
+    expect(runtime.approvals.snapshot().sendPermission).toBeNull();
+    prompts.length = 0;
+    allowSend = true;
+    expect(await requestTargetApproval(runtime, target)).toBe(true);
+    expect(prompts).toEqual(["送信許可"]);
+    expect(runtime.approvals.evaluateSend({ destination, target })).toEqual({ kind: "allow" });
   });
 
   test("resets full operation mode back to final approval mode on stop", async () => {
