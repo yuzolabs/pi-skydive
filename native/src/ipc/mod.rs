@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use json::{JsonObject, JsonValue, object_to_json, parse_object};
 
+use crate::audio::capture::{CaptureFactory, default_capture_factory};
+use crate::audio::voice::{VoiceEvent, VoiceRuntime, VoiceStatus};
 use crate::desktop;
 use crate::hud::HudService;
 use crate::hud::geometry::HudSpec;
@@ -16,7 +18,7 @@ use crate::uia::observation::{self, ObservationStore};
 
 pub mod json;
 
-pub const PROTOCOL_VERSION: i64 = 2;
+pub const PROTOCOL_VERSION: i64 = 3;
 pub const NATIVE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,7 @@ pub struct NativeSession {
     interrupt_counter: Arc<AtomicU64>,
     observations: ObservationStore,
     hud: HudService,
+    voice: VoiceRuntime,
 }
 
 impl Default for NativeSession {
@@ -60,6 +63,10 @@ impl Default for NativeSession {
 
 impl NativeSession {
     pub fn new() -> Self {
+        Self::with_voice_factory(default_capture_factory())
+    }
+
+    pub fn with_voice_factory(factory: Arc<dyn CaptureFactory>) -> Self {
         Self {
             session_id: None,
             interrupt_generation: 0,
@@ -72,6 +79,7 @@ impl NativeSession {
             interrupt_counter: Arc::new(AtomicU64::new(0)),
             observations: ObservationStore::new(),
             hud: HudService::new(),
+            voice: VoiceRuntime::new(factory),
         }
     }
 
@@ -240,6 +248,10 @@ impl NativeSession {
                 | "emergency_stop"
                 | "interrupt"
                 | "resume"
+                | "audio_devices"
+                | "voice_start"
+                | "voice_stop"
+                | "voice_status"
                 | "shutdown"
         ) {
             return vec![self.error_response(
@@ -258,6 +270,7 @@ impl NativeSession {
         if kind == "shutdown" {
             self.seen_commands.insert(command_id.clone());
             let _ = self.hud.clear();
+            self.voice.stop();
             cua::shutdown_driver();
             input::release_pressed();
             input::disable_monitor();
@@ -575,6 +588,44 @@ impl NativeSession {
                 Ok(()) => vec![self.ok_response(&command_id)],
                 Err(message) => vec![self.error_response(&command_id, "hud_failed", &message)],
             },
+            "audio_devices" => {
+                let inputs = self
+                    .voice
+                    .devices()
+                    .into_iter()
+                    .map(|device| {
+                        JsonValue::Object(JsonObject::from([
+                            ("id".to_string(), JsonValue::String(device.id)),
+                            ("name".to_string(), JsonValue::String(device.name)),
+                            ("is_default".to_string(), JsonValue::Bool(device.is_default)),
+                        ]))
+                    })
+                    .collect();
+                let data = JsonValue::Object(JsonObject::from([(
+                    "inputs".to_string(),
+                    JsonValue::Array(inputs),
+                )]));
+                vec![self.ok_response_with_data(&command_id, data)]
+            }
+            "voice_start" => {
+                let device_id = string_param(&params, "device_id").map(ToString::to_string);
+                match self.voice.start(device_id) {
+                    Ok(status) => {
+                        vec![self.ok_response_with_data(&command_id, voice_status_to_json(&status))]
+                    }
+                    Err(message) => {
+                        vec![self.error_response(&command_id, "audio_failed", &message)]
+                    }
+                }
+            }
+            "voice_stop" => {
+                let status = self.voice.stop();
+                vec![self.ok_response_with_data(&command_id, voice_status_to_json(&status))]
+            }
+            "voice_status" => {
+                let status = self.voice.status();
+                vec![self.ok_response_with_data(&command_id, voice_status_to_json(&status))]
+            }
             "desktop_act" => {
                 if self.paused {
                     return vec![self.error_response(
@@ -654,6 +705,7 @@ impl NativeSession {
 
     fn stop_event(&mut self, reason: &str) -> Outgoing {
         let _ = self.hud.clear();
+        self.voice.stop();
         cua::shutdown_driver();
         input::release_pressed();
         input::disable_monitor();
@@ -680,6 +732,40 @@ impl NativeSession {
             return None;
         }
         Some(self.stop_event(reason))
+    }
+
+    pub fn poll_voice_events(&mut self) -> Vec<Outgoing> {
+        let Some(session_id) = self.session_id.clone() else {
+            return Vec::new();
+        };
+        let events = self.voice.poll(Duration::from_millis(0));
+        events
+            .into_iter()
+            .map(|event| {
+                let line = match event {
+                    VoiceEvent::SpeechStarted { utterance_id } => object_to_json(&[
+                        ("type", JsonValue::String("speech_started".to_string())),
+                        ("session_id", JsonValue::String(session_id.clone())),
+                        ("utterance_id", JsonValue::Integer(utterance_id as i64)),
+                    ]),
+                    VoiceEvent::SpeechFinal { utterance_id } => object_to_json(&[
+                        ("type", JsonValue::String("speech_final".to_string())),
+                        ("session_id", JsonValue::String(session_id.clone())),
+                        ("utterance_id", JsonValue::Integer(utterance_id as i64)),
+                    ]),
+                    VoiceEvent::AudioError { code, message } => object_to_json(&[
+                        ("type", JsonValue::String("audio_error".to_string())),
+                        ("session_id", JsonValue::String(session_id.clone())),
+                        ("code", JsonValue::String(code)),
+                        ("message", JsonValue::String(message)),
+                    ]),
+                };
+                Outgoing {
+                    line,
+                    exit_after: false,
+                }
+            })
+            .collect()
     }
 
     fn ok_response(&self, command_id: &str) -> Outgoing {
@@ -733,10 +819,30 @@ impl NativeSession {
 impl Drop for NativeSession {
     fn drop(&mut self) {
         self.hud.shutdown();
+        self.voice.stop();
         cua::shutdown_driver();
         input::release_pressed();
         input::disable_monitor();
     }
+}
+
+fn voice_status_to_json(status: &VoiceStatus) -> JsonValue {
+    let mut map = JsonObject::new();
+    map.insert("active".to_string(), JsonValue::Bool(status.active));
+    map.insert("speaking".to_string(), JsonValue::Bool(status.speaking));
+    if let Some(device_id) = &status.device_id {
+        map.insert(
+            "device_id".to_string(),
+            JsonValue::String(device_id.clone()),
+        );
+    }
+    if let Some(device_name) = &status.device_name {
+        map.insert(
+            "device_name".to_string(),
+            JsonValue::String(device_name.clone()),
+        );
+    }
+    JsonValue::Object(map)
 }
 
 fn string_param<'a>(params: &'a JsonObject, key: &str) -> Option<&'a str> {
@@ -827,6 +933,11 @@ pub fn run_stdio() -> std::io::Result<()> {
             stdout.write_all(b"\n")?;
             stdout.flush()?;
         }
+        for outgoing in session.poll_voice_events() {
+            stdout.write_all(outgoing.line.as_bytes())?;
+            stdout.write_all(b"\n")?;
+            stdout.flush()?;
+        }
         if should_exit {
             return Ok(());
         }
@@ -842,7 +953,7 @@ mod tests {
     }
 
     fn hello() -> String {
-        r#"{"type":"hello","protocol_version":2,"extension_version":"0.1.0","session_id":"s1"}"#
+        r#"{"type":"hello","protocol_version":3,"extension_version":"0.1.0","session_id":"s1"}"#
             .to_string()
     }
 
@@ -880,6 +991,135 @@ mod tests {
             observation_id,
             kind,
         )
+    }
+
+    struct FakeCapture {
+        receiver: mpsc::Receiver<crate::audio::capture::CaptureMessage>,
+    }
+
+    impl crate::audio::capture::AudioCapture for FakeCapture {
+        fn recv_timeout(
+            &mut self,
+            timeout: Duration,
+        ) -> Option<crate::audio::capture::CaptureMessage> {
+            self.receiver.recv_timeout(timeout).ok()
+        }
+    }
+
+    struct FakeVoiceFactory {
+        sender: std::sync::Mutex<Option<mpsc::Sender<crate::audio::capture::CaptureMessage>>>,
+    }
+
+    impl FakeVoiceFactory {
+        fn push(&self, message: crate::audio::capture::CaptureMessage) {
+            if let Ok(guard) = self.sender.lock()
+                && let Some(sender) = guard.as_ref()
+            {
+                let _ = sender.send(message);
+            }
+        }
+    }
+
+    impl crate::audio::capture::CaptureFactory for FakeVoiceFactory {
+        fn devices(&self) -> Vec<crate::audio::capture::AudioDeviceInfo> {
+            vec![crate::audio::capture::AudioDeviceInfo {
+                id: "input:0".to_string(),
+                name: "Fake Mic".to_string(),
+                is_default: true,
+            }]
+        }
+
+        fn open(
+            &self,
+            _device_id: Option<&str>,
+        ) -> Result<Box<dyn crate::audio::capture::AudioCapture>, String> {
+            let (sender, receiver) = mpsc::channel();
+            if let Ok(mut guard) = self.sender.lock() {
+                *guard = Some(sender);
+            }
+            Ok(Box::new(FakeCapture { receiver }))
+        }
+    }
+
+    fn speech_frame() -> Vec<i16> {
+        (0..crate::audio::vad::FRAME_SAMPLES)
+            .map(|index| if index % 2 == 0 { 8_000 } else { -8_000 })
+            .collect()
+    }
+
+    fn silence_frame() -> Vec<i16> {
+        vec![0; crate::audio::vad::FRAME_SAMPLES]
+    }
+
+    fn response_data(object: &JsonObject) -> &JsonObject {
+        match object.get("data") {
+            Some(JsonValue::Object(map)) => map,
+            other => panic!("response data missing: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn voice_commands_control_capture_and_emit_events() {
+        let factory = Arc::new(FakeVoiceFactory {
+            sender: std::sync::Mutex::new(None),
+        });
+        let mut session = NativeSession::with_voice_factory(factory.clone());
+        let _ = session.handle_line(&hello());
+
+        let devices = session.handle_line(&command("c1", "s1", 0, 0, "obs-1", "audio_devices"));
+        let devices_object = parse_line(&devices[0].line);
+        let data = response_data(&devices_object);
+        match data.get("inputs") {
+            Some(JsonValue::Array(inputs)) => assert_eq!(inputs.len(), 1),
+            other => panic!("inputs missing: {other:?}"),
+        }
+
+        let started = session.handle_line(&command("c2", "s1", 0, 0, "obs-1", "voice_start"));
+        let started_object = parse_line(&started[0].line);
+        assert_eq!(string_field(&started_object, "status"), Some("ok"));
+        match response_data(&started_object).get("active") {
+            Some(JsonValue::Bool(value)) => assert!(*value),
+            other => panic!("active missing: {other:?}"),
+        }
+
+        for _ in 0..4 {
+            factory.push(crate::audio::capture::CaptureMessage::Frame(speech_frame()));
+        }
+        for _ in 0..6 {
+            factory.push(crate::audio::capture::CaptureMessage::Frame(silence_frame()));
+        }
+        let event_types: Vec<String> = session
+            .poll_voice_events()
+            .into_iter()
+            .map(|outgoing| {
+                let object = parse_line(&outgoing.line);
+                string_field(&object, "type").unwrap_or("").to_string()
+            })
+            .collect();
+        assert!(event_types.iter().any(|kind| kind == "speech_started"));
+        assert!(event_types.iter().any(|kind| kind == "speech_final"));
+
+        let status = session.handle_line(&command("c3", "s1", 0, 0, "obs-1", "voice_status"));
+        match response_data(&parse_line(&status[0].line)).get("active") {
+            Some(JsonValue::Bool(value)) => assert!(*value),
+            other => panic!("active missing: {other:?}"),
+        }
+
+        factory.push(crate::audio::capture::CaptureMessage::Error(
+            "device unplugged".to_string(),
+        ));
+        let errors = session.poll_voice_events();
+        assert!(errors.iter().any(|outgoing| {
+            let object = parse_line(&outgoing.line);
+            string_field(&object, "type") == Some("audio_error")
+                && string_field(&object, "code") == Some("capture_error")
+        }));
+
+        let stopped = session.handle_line(&command("c4", "s1", 0, 0, "obs-1", "voice_stop"));
+        match response_data(&parse_line(&stopped[0].line)).get("active") {
+            Some(JsonValue::Bool(value)) => assert!(!*value),
+            other => panic!("active missing: {other:?}"),
+        }
     }
 
     #[test]
@@ -929,7 +1169,7 @@ mod tests {
         );
         assert_eq!(
             integer_field(&object, "extension_protocol_version"),
-            Some(2)
+            Some(3)
         );
     }
 

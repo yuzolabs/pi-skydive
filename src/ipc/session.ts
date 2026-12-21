@@ -1,4 +1,6 @@
 import {
+  type AudioDevicesData,
+  type AudioErrorEvent,
   type CommandKind,
   type CommandParams,
   type CommandResponse,
@@ -10,6 +12,9 @@ import {
   parseCommandData,
   parseJsonLine,
   parseNativeMessage,
+  type SpeechFinalEvent,
+  type SpeechStartedEvent,
+  type VoiceStatusData,
 } from "./protocol";
 import { type IpcTransport, sendMessage } from "./transport";
 
@@ -61,6 +66,13 @@ export type CommandResult =
   | { commandId: string; status: "ok"; kind: "list_windows"; data: ListWindowsData }
   | { commandId: string; status: "ok"; kind: "observe"; data: ObservationData }
   | { commandId: string; status: "ok"; kind: "interrupt"; data: InterruptData }
+  | { commandId: string; status: "ok"; kind: "audio_devices"; data: AudioDevicesData }
+  | {
+      commandId: string;
+      status: "ok";
+      kind: "voice_start" | "voice_stop" | "voice_status";
+      data: VoiceStatusData;
+    }
   | {
       commandId: string;
       status: "ok";
@@ -79,6 +91,9 @@ export interface IpcSessionOptions {
   extensionVersion: string;
   commandTimeoutMs?: number;
   onStop?: (state: StopState) => void;
+  onSpeechStarted?: (event: SpeechStartedEvent) => void;
+  onSpeechFinal?: (event: SpeechFinalEvent) => void;
+  onAudioError?: (event: AudioErrorEvent) => void;
 }
 
 type SessionState = "idle" | "connecting" | "ready" | "stopped";
@@ -257,6 +272,27 @@ export class IpcSession {
       case "protocol_error":
         this.protocolErrors.push(`${message.code}: ${message.message}`);
         return;
+      case "speech_started":
+        if (message.session_id !== this.options.sessionId) {
+          this.protocolErrors.push(`speech_started session mismatch: ${message.session_id}`);
+          return;
+        }
+        this.options.onSpeechStarted?.(message);
+        return;
+      case "speech_final":
+        if (message.session_id !== this.options.sessionId) {
+          this.protocolErrors.push(`speech_final session mismatch: ${message.session_id}`);
+          return;
+        }
+        this.options.onSpeechFinal?.(message);
+        return;
+      case "audio_error":
+        if (message.session_id !== this.options.sessionId) {
+          this.protocolErrors.push(`audio_error session mismatch: ${message.session_id}`);
+          return;
+        }
+        this.options.onAudioError?.(message);
+        return;
     }
   }
 
@@ -330,6 +366,24 @@ export class IpcSession {
             commandId: message.command_id,
             status: "ok",
             kind: "interrupt",
+            data: value.data,
+          });
+          return;
+        case "audio_devices":
+          pending.resolve({
+            commandId: message.command_id,
+            status: "ok",
+            kind: "audio_devices",
+            data: value.data,
+          });
+          return;
+        case "voice_start":
+        case "voice_stop":
+        case "voice_status":
+          pending.resolve({
+            commandId: message.command_id,
+            status: "ok",
+            kind: value.kind,
             data: value.data,
           });
           return;

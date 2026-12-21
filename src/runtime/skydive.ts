@@ -20,7 +20,12 @@ import {
 } from "../desktop/input";
 import { type DesktopOperationOptions, desktopOperationRequest } from "../desktop/operation";
 import type { DesktopAction } from "../desktop/types";
-import type { ListWindowsData, ObservationData } from "../ipc/protocol";
+import type {
+  AudioDevicesData,
+  ListWindowsData,
+  ObservationData,
+  VoiceStatusData,
+} from "../ipc/protocol";
 import { IpcError, IpcSession } from "../ipc/session";
 import { executionContextFromSession, operationExpectationFromSession } from "../operation/context";
 import { OperationGate } from "../operation/gate";
@@ -249,6 +254,73 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     this.voiceController.stop();
   }
 
+  async listAudioDevices(): Promise<AudioDevicesData> {
+    const session = await this.ensureSession();
+    const result = await session.sendCommand({
+      commandId: randomUUID(),
+      kind: "audio_devices",
+    });
+    if (result.kind !== "audio_devices") {
+      throw new IpcError(
+        "invalid_response",
+        "native returned an unexpected audio_devices response",
+      );
+    }
+    return result.data;
+  }
+
+  async startVoiceCapture(options: { readonly deviceId?: string } = {}): Promise<VoiceStatusData> {
+    if (this.stopController.isStopped) {
+      throw new IpcError("stopped", "operations are stopped; run /skydive start to resume");
+    }
+    const session = await this.ensureSession();
+    const result = await session.sendCommand({
+      commandId: randomUUID(),
+      kind: "voice_start",
+      params: options.deviceId === undefined ? {} : { device_id: options.deviceId },
+    });
+    if (result.kind !== "voice_start") {
+      throw new IpcError("invalid_response", "native returned an unexpected voice_start response");
+    }
+    this.voiceController.start();
+    return result.data;
+  }
+
+  async stopVoiceCapture(): Promise<VoiceStatusData> {
+    const session = this.session;
+    let status: VoiceStatusData = { active: false, speaking: false };
+    if (session !== null && session.state === "ready") {
+      try {
+        const result = await session.sendCommand({ commandId: randomUUID(), kind: "voice_stop" });
+        if (result.kind === "voice_stop") {
+          status = result.data;
+        }
+      } catch {
+        // The helper may already be stopped or gone.
+      }
+    }
+    this.voiceController.stop();
+    return status;
+  }
+
+  async voiceCaptureStatus(): Promise<VoiceStatusData> {
+    const session = await this.ensureSession();
+    const result = await session.sendCommand({ commandId: randomUUID(), kind: "voice_status" });
+    if (result.kind !== "voice_status") {
+      throw new IpcError("invalid_response", "native returned an unexpected voice_status response");
+    }
+    return result.data;
+  }
+
+  handleVoiceAudioError(code: string, message: string): void {
+    this.voiceController.stop();
+    this.stopController.stop("emergency_stop");
+    this.notify({
+      message: `Skydive audio stopped (${code}): ${message}`,
+      level: "warning",
+    });
+  }
+
   notifyVoiceExecuting(): void {
     this.voiceController.instructionConfirmed();
   }
@@ -347,6 +419,20 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
         this.targetVersions.clear();
         this.stopController.stop(normalizeStopReason(state.reason));
         void this.releaseNativeProcess();
+      },
+      onSpeechStarted: () => {
+        void this.handleVoiceSpeechStarted();
+      },
+      onSpeechFinal: (event) => {
+        if (event.text !== undefined) {
+          void this.handleVoiceSpeechFinal({
+            text: event.text,
+            generation: this.voiceGeneration,
+          });
+        }
+      },
+      onAudioError: (event) => {
+        this.handleVoiceAudioError(event.code, event.message);
       },
     });
     this.session = session;
