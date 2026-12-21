@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
 
 use crate::desktop;
@@ -23,6 +25,21 @@ pub fn take_stop_reason() -> Option<&'static str> {
 #[cfg(not(windows))]
 pub fn take_stop_reason() -> Option<&'static str> {
     None
+}
+
+static EMERGENCY_STOP: AtomicBool = AtomicBool::new(false);
+
+pub fn request_emergency_stop() {
+    EMERGENCY_STOP.store(true, Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+pub fn emergency_stop_requested() -> bool {
+    EMERGENCY_STOP.load(Ordering::SeqCst)
+}
+
+pub fn take_emergency_stop() -> bool {
+    EMERGENCY_STOP.swap(false, Ordering::SeqCst)
 }
 
 const MAX_TEXT_CHARS: usize = 10_000;
@@ -93,6 +110,8 @@ pub trait InputSink {
     fn focus_window(&mut self, hwnd: i64) -> Result<(), String>;
     fn move_window(&mut self, hwnd: i64, x: i32, y: i32) -> Result<(), String>;
     fn resize_window(&mut self, hwnd: i64, width: i32, height: i32) -> Result<(), String>;
+    fn check_pointer_target(&mut self, x: i32, y: i32, hwnd: i64) -> Result<(), String>;
+    fn ensure_foreground(&mut self, hwnd: i64) -> Result<(), String>;
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -148,8 +167,10 @@ impl InputState {
     }
 }
 
+#[cfg(windows)]
 static INPUT_STATE: OnceLock<Mutex<InputState>> = OnceLock::new();
 
+#[cfg(windows)]
 pub fn input_state() -> &'static Mutex<InputState> {
     INPUT_STATE.get_or_init(|| Mutex::new(InputState::new()))
 }
@@ -272,6 +293,9 @@ pub fn parse_action(params: &JsonObject) -> Result<InputAction, String> {
                 }
                 keys.push(name.clone());
             }
+            if is_blocked_key_combo(&keys) {
+                return Err("key combination is not allowed".to_string());
+            }
             Ok(InputAction::Key { keys })
         }
         "window_focus" => Ok(InputAction::WindowFocus),
@@ -291,13 +315,27 @@ pub fn parse_action(params: &JsonObject) -> Result<InputAction, String> {
     }
 }
 
+fn is_blocked_key_combo(keys: &[String]) -> bool {
+    let normalized: Vec<String> = keys
+        .iter()
+        .map(|key| key.trim().to_ascii_uppercase())
+        .collect();
+    let has = |name: &str| normalized.iter().any(|key| key == name);
+    if has("WIN") || has("SUPER") || has("META") {
+        return true;
+    }
+    if has("ALT") && (has("TAB") || has("ESC") || has("ESCAPE") || has("F4")) {
+        return true;
+    }
+    has("CTRL") && has("SHIFT") && (has("ESC") || has("ESCAPE"))
+}
+
 pub fn virtual_key(name: &str) -> Option<u16> {
     let normalized = name.trim().to_ascii_uppercase();
     let special = match normalized.as_str() {
         "CTRL" | "CONTROL" => Some(0x11),
         "SHIFT" => Some(0x10),
         "ALT" => Some(0x12),
-        "WIN" | "SUPER" | "META" => Some(0x5B),
         "ENTER" | "RETURN" => Some(VK_RETURN),
         "ESC" | "ESCAPE" => Some(0x1B),
         "TAB" => Some(0x09),
@@ -351,6 +389,7 @@ pub fn execute_action_with<S: InputSink>(
     action: &InputAction,
     observation: Option<&Observation>,
     target_hwnd: i64,
+    target_bounds: desktop::Rect,
     state: &mut InputState,
     sink: &mut S,
     should_stop: &dyn Fn() -> bool,
@@ -359,7 +398,15 @@ pub fn execute_action_with<S: InputSink>(
         state.release_all(sink);
         return Err("stopped".to_string());
     }
-    let outcome = run_action(action, observation, target_hwnd, state, sink, should_stop);
+    let outcome = run_action(
+        action,
+        observation,
+        target_hwnd,
+        target_bounds,
+        state,
+        sink,
+        should_stop,
+    );
     if outcome.is_err() {
         state.release_all(sink);
     }
@@ -378,13 +425,16 @@ fn run_action<S: InputSink>(
     action: &InputAction,
     observation: Option<&Observation>,
     target_hwnd: i64,
+    target_bounds: desktop::Rect,
     state: &mut InputState,
     sink: &mut S,
     should_stop: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     match action {
         InputAction::MouseMove { x, y, element_id } => {
-            let (point_x, point_y) = resolve_point(*x, *y, element_id.as_deref(), observation)?;
+            let (point_x, point_y) =
+                resolve_point(*x, *y, element_id.as_deref(), observation, target_bounds)?;
+            sink.check_pointer_target(point_x, point_y, target_hwnd)?;
             sink.mouse_move(point_x, point_y)
         }
         InputAction::Click {
@@ -394,10 +444,13 @@ fn run_action<S: InputSink>(
             button,
             count,
         } => {
-            let (point_x, point_y) = resolve_point(*x, *y, element_id.as_deref(), observation)?;
+            let (point_x, point_y) =
+                resolve_point(*x, *y, element_id.as_deref(), observation, target_bounds)?;
+            sink.check_pointer_target(point_x, point_y, target_hwnd)?;
             sink.mouse_move(point_x, point_y)?;
             for index in 0..*count {
                 check_stop(should_stop)?;
+                sink.check_pointer_target(point_x, point_y, target_hwnd)?;
                 state.button_down(*button);
                 sink.mouse_button(*button, true)?;
                 check_stop(should_stop)?;
@@ -416,8 +469,10 @@ fn run_action<S: InputSink>(
             to_y,
             button,
         } => {
-            validate_point(*from_x, *from_y)?;
-            validate_point(*to_x, *to_y)?;
+            validate_point(*from_x, *from_y, target_bounds)?;
+            validate_point(*to_x, *to_y, target_bounds)?;
+            sink.check_pointer_target(*from_x, *from_y, target_hwnd)?;
+            sink.check_pointer_target(*to_x, *to_y, target_hwnd)?;
             sink.mouse_move(*from_x, *from_y)?;
             check_stop(should_stop)?;
             state.button_down(*button);
@@ -426,6 +481,7 @@ fn run_action<S: InputSink>(
                 check_stop(should_stop)?;
                 let x = from_x + (to_x - from_x) * step / DRAG_STEPS;
                 let y = from_y + (to_y - from_y) * step / DRAG_STEPS;
+                sink.check_pointer_target(x, y, target_hwnd)?;
                 sink.mouse_move(x, y)?;
             }
             check_stop(should_stop)?;
@@ -440,8 +496,11 @@ fn run_action<S: InputSink>(
             horizontal,
             amount,
         } => {
+            sink.ensure_foreground(target_hwnd)?;
             if x.is_some() || element_id.is_some() {
-                let (point_x, point_y) = resolve_point(*x, *y, element_id.as_deref(), observation)?;
+                let (point_x, point_y) =
+                    resolve_point(*x, *y, element_id.as_deref(), observation, target_bounds)?;
+                sink.check_pointer_target(point_x, point_y, target_hwnd)?;
                 sink.mouse_move(point_x, point_y)?;
             }
             let delta = amount
@@ -454,6 +513,7 @@ fn run_action<S: InputSink>(
             }
         }
         InputAction::Text { text } => {
+            sink.ensure_foreground(target_hwnd)?;
             for character in text.chars() {
                 check_stop(should_stop)?;
                 if character == '\r' {
@@ -476,6 +536,10 @@ fn run_action<S: InputSink>(
             Ok(())
         }
         InputAction::Key { keys } => {
+            if is_blocked_key_combo(keys) {
+                return Err("key combination is not allowed".to_string());
+            }
+            sink.ensure_foreground(target_hwnd)?;
             let mut pressed = Vec::with_capacity(keys.len());
             for name in keys {
                 let vk = virtual_key(name).ok_or_else(|| format!("unsupported key: {name}"))?;
@@ -504,6 +568,7 @@ fn resolve_point(
     y: Option<i32>,
     element_id: Option<&str>,
     observation: Option<&Observation>,
+    target_bounds: desktop::Rect,
 ) -> Result<(i32, i32), String> {
     if let Some(element_id) = element_id {
         let observation =
@@ -514,23 +579,23 @@ fn resolve_point(
             .ok_or_else(|| format!("element {element_id} was not found in the observation"))?;
         let point_x = element.bounds.x + element.bounds.width / 2;
         let point_y = element.bounds.y + element.bounds.height / 2;
-        validate_point(point_x, point_y)?;
+        validate_point(point_x, point_y, target_bounds)?;
         return Ok((point_x, point_y));
     }
     match (x, y) {
         (Some(point_x), Some(point_y)) => {
-            validate_point(point_x, point_y)?;
+            validate_point(point_x, point_y, target_bounds)?;
             Ok((point_x, point_y))
         }
         _ => Err("a point or element_id is required".to_string()),
     }
 }
 
-fn validate_point(x: i32, y: i32) -> Result<(), String> {
-    if desktop::virtual_screen_bounds().contains(x, y) {
+fn validate_point(x: i32, y: i32, target_bounds: desktop::Rect) -> Result<(), String> {
+    if target_bounds.contains(x, y) {
         Ok(())
     } else {
-        Err("point is outside the desktop".to_string())
+        Err("point is outside the target window".to_string())
     }
 }
 
@@ -582,12 +647,31 @@ fn required_i32(params: &JsonObject, key: &str) -> Result<i32, String> {
 }
 
 #[cfg(windows)]
+struct MonitorGuard;
+
+#[cfg(windows)]
+impl MonitorGuard {
+    fn start() -> Self {
+        windows::enable_monitor();
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MonitorGuard {
+    fn drop(&mut self) {
+        windows::disable_monitor();
+    }
+}
+
+#[cfg(windows)]
 pub fn execute_action(
     action: &InputAction,
     observation: Option<&Observation>,
     target_hwnd: i64,
+    target_bounds: desktop::Rect,
 ) -> Result<(), String> {
-    windows::enable_monitor();
+    let _monitor = MonitorGuard::start();
     let Ok(mut state) = input_state().lock() else {
         return Err("input state lock is poisoned".to_string());
     };
@@ -596,6 +680,7 @@ pub fn execute_action(
         action,
         observation,
         target_hwnd,
+        target_bounds,
         &mut state,
         &mut sink,
         &windows::stop_requested,
@@ -603,12 +688,69 @@ pub fn execute_action(
 }
 
 #[cfg(not(windows))]
+struct UnsupportedInputSink;
+
+#[cfg(not(windows))]
+impl InputSink for UnsupportedInputSink {
+    fn key_event(&mut self, _vk: u16, _up: bool) -> Result<(), String> {
+        Err("desktop input requires Windows".to_string())
+    }
+
+    fn unicode_char(&mut self, _unit: u16, _up: bool) -> Result<(), String> {
+        Err("desktop input requires Windows".to_string())
+    }
+
+    fn mouse_move(&mut self, _x: i32, _y: i32) -> Result<(), String> {
+        Err("desktop input requires Windows".to_string())
+    }
+
+    fn mouse_button(&mut self, _button: MouseButton, _down: bool) -> Result<(), String> {
+        Err("desktop input requires Windows".to_string())
+    }
+
+    fn mouse_wheel(&mut self, _delta_x: i32, _delta_y: i32) -> Result<(), String> {
+        Err("desktop input requires Windows".to_string())
+    }
+
+    fn focus_window(&mut self, _hwnd: i64) -> Result<(), String> {
+        Err("desktop input requires Windows".to_string())
+    }
+
+    fn move_window(&mut self, _hwnd: i64, _x: i32, _y: i32) -> Result<(), String> {
+        Err("desktop input requires Windows".to_string())
+    }
+
+    fn resize_window(&mut self, _hwnd: i64, _width: i32, _height: i32) -> Result<(), String> {
+        Err("desktop input requires Windows".to_string())
+    }
+
+    fn check_pointer_target(&mut self, _x: i32, _y: i32, _hwnd: i64) -> Result<(), String> {
+        Err("desktop input requires Windows".to_string())
+    }
+
+    fn ensure_foreground(&mut self, _hwnd: i64) -> Result<(), String> {
+        Err("desktop input requires Windows".to_string())
+    }
+}
+
+#[cfg(not(windows))]
 pub fn execute_action(
-    _action: &InputAction,
-    _observation: Option<&Observation>,
-    _target_hwnd: i64,
+    action: &InputAction,
+    observation: Option<&Observation>,
+    target_hwnd: i64,
+    target_bounds: desktop::Rect,
 ) -> Result<(), String> {
-    Err("desktop input requires Windows".to_string())
+    let mut state = InputState::new();
+    let mut sink = UnsupportedInputSink;
+    execute_action_with(
+        action,
+        observation,
+        target_hwnd,
+        target_bounds,
+        &mut state,
+        &mut sink,
+        &|| false,
+    )
 }
 
 #[cfg(test)]
@@ -625,6 +767,12 @@ mod tests {
     #[derive(Default)]
     struct RecordingSink {
         events: Vec<String>,
+        pointer_target_error: bool,
+        foreground_error: bool,
+    }
+
+    fn target_bounds() -> Rect {
+        Rect::new(0, 0, 800, 600)
     }
 
     impl InputSink for RecordingSink {
@@ -672,6 +820,22 @@ mod tests {
             self.events
                 .push(format!("resize_window:{hwnd}:{width}x{height}"));
             Ok(())
+        }
+
+        fn check_pointer_target(&mut self, _x: i32, _y: i32, _hwnd: i64) -> Result<(), String> {
+            if self.pointer_target_error {
+                Err("pointer is over a different window".to_string())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn ensure_foreground(&mut self, _hwnd: i64) -> Result<(), String> {
+            if self.foreground_error {
+                Err("target window is not in the foreground".to_string())
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -798,6 +962,25 @@ mod tests {
         assert_eq!(virtual_key("pageup"), Some(0x21));
         assert_eq!(virtual_key("unknown-key"), None);
         assert_eq!(virtual_key("F25"), None);
+        assert_eq!(virtual_key("WIN"), None);
+    }
+
+    #[test]
+    fn rejects_os_global_key_combinations() {
+        assert!(
+            parse_action(&parse_object(r#"{"action":"key","keys":["WIN","R"]}"#).expect("json"))
+                .is_err()
+        );
+        assert!(
+            parse_action(&parse_object(r#"{"action":"key","keys":["ALT","TAB"]}"#).expect("json"))
+                .is_err()
+        );
+        assert!(
+            parse_action(
+                &parse_object(r#"{"action":"key","keys":["CTRL","SHIFT","ESC"]}"#).expect("json")
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -813,6 +996,7 @@ mod tests {
             &action,
             Some(&observation),
             10,
+            target_bounds(),
             &mut state,
             &mut sink,
             &|| false,
@@ -838,7 +1022,16 @@ mod tests {
         };
         let mut state = InputState::new();
         let mut sink = RecordingSink::default();
-        execute_action_with(&action, None, 10, &mut state, &mut sink, &|| false).expect("text");
+        execute_action_with(
+            &action,
+            None,
+            10,
+            target_bounds(),
+            &mut state,
+            &mut sink,
+            &|| false,
+        )
+        .expect("text");
         assert_eq!(
             sink.events,
             vec![
@@ -860,11 +1053,19 @@ mod tests {
         let mut state = InputState::new();
         let mut sink = RecordingSink::default();
         let checks = std::cell::Cell::new(0usize);
-        let result = execute_action_with(&action, None, 10, &mut state, &mut sink, &|| {
-            let seen = checks.get();
-            checks.set(seen + 1);
-            seen >= 2
-        });
+        let result = execute_action_with(
+            &action,
+            None,
+            10,
+            target_bounds(),
+            &mut state,
+            &mut sink,
+            &|| {
+                let seen = checks.get();
+                checks.set(seen + 1);
+                seen >= 2
+            },
+        );
         assert_eq!(result, Err("stopped".to_string()));
         assert_eq!(sink.events, vec!["key:17:down", "key:17:up"]);
         assert!(state.pressed_keys().is_empty());
@@ -881,7 +1082,16 @@ mod tests {
         };
         let mut state = InputState::new();
         let mut sink = RecordingSink::default();
-        execute_action_with(&action, None, 10, &mut state, &mut sink, &|| false).expect("drag");
+        execute_action_with(
+            &action,
+            None,
+            10,
+            target_bounds(),
+            &mut state,
+            &mut sink,
+            &|| false,
+        )
+        .expect("drag");
         assert_eq!(sink.events.first().map(String::as_str), Some("move:0,0"));
         assert_eq!(
             sink.events.last().map(String::as_str),
@@ -902,7 +1112,16 @@ mod tests {
         };
         let mut state = InputState::new();
         let mut sink = RecordingSink::default();
-        execute_action_with(&vertical, None, 10, &mut state, &mut sink, &|| false).expect("scroll");
+        execute_action_with(
+            &vertical,
+            None,
+            10,
+            target_bounds(),
+            &mut state,
+            &mut sink,
+            &|| false,
+        )
+        .expect("scroll");
         assert_eq!(sink.events, vec!["move:10,20", "wheel:0,-240"]);
 
         let horizontal = InputAction::Scroll {
@@ -913,8 +1132,16 @@ mod tests {
             amount: 1,
         };
         let mut sink = RecordingSink::default();
-        execute_action_with(&horizontal, None, 10, &mut state, &mut sink, &|| false)
-            .expect("scroll");
+        execute_action_with(
+            &horizontal,
+            None,
+            10,
+            target_bounds(),
+            &mut state,
+            &mut sink,
+            &|| false,
+        )
+        .expect("scroll");
         assert_eq!(sink.events, vec!["wheel:120,0"]);
     }
 
@@ -926,8 +1153,117 @@ mod tests {
         .expect("resize");
         let mut state = InputState::new();
         let mut sink = RecordingSink::default();
-        execute_action_with(&action, None, 42, &mut state, &mut sink, &|| false).expect("resize");
+        execute_action_with(
+            &action,
+            None,
+            42,
+            target_bounds(),
+            &mut state,
+            &mut sink,
+            &|| false,
+        )
+        .expect("resize");
         assert_eq!(sink.events, vec!["resize_window:42:640x480"]);
+    }
+
+    #[test]
+    fn rejects_pointer_actions_outside_the_target_window() {
+        let action = InputAction::Click {
+            x: Some(900),
+            y: Some(700),
+            element_id: None,
+            button: MouseButton::Left,
+            count: 1,
+        };
+        let mut state = InputState::new();
+        let mut sink = RecordingSink::default();
+        let result = execute_action_with(
+            &action,
+            None,
+            10,
+            target_bounds(),
+            &mut state,
+            &mut sink,
+            &|| false,
+        );
+        assert_eq!(
+            result,
+            Err("point is outside the target window".to_string())
+        );
+        assert!(sink.events.is_empty());
+    }
+
+    #[test]
+    fn rejects_pointer_actions_over_another_window() {
+        let action = InputAction::Click {
+            x: Some(10),
+            y: Some(20),
+            element_id: None,
+            button: MouseButton::Left,
+            count: 1,
+        };
+        let mut state = InputState::new();
+        let mut sink = RecordingSink {
+            pointer_target_error: true,
+            ..RecordingSink::default()
+        };
+        let result = execute_action_with(
+            &action,
+            None,
+            10,
+            target_bounds(),
+            &mut state,
+            &mut sink,
+            &|| false,
+        );
+        assert_eq!(
+            result,
+            Err("pointer is over a different window".to_string())
+        );
+        assert!(sink.events.is_empty());
+    }
+
+    #[test]
+    fn requires_target_foreground_for_text_and_keys() {
+        let mut state = InputState::new();
+        let mut sink = RecordingSink {
+            foreground_error: true,
+            ..RecordingSink::default()
+        };
+        let text = InputAction::Text {
+            text: "x".to_string(),
+        };
+        let result = execute_action_with(
+            &text,
+            None,
+            10,
+            target_bounds(),
+            &mut state,
+            &mut sink,
+            &|| false,
+        );
+        assert_eq!(
+            result,
+            Err("target window is not in the foreground".to_string())
+        );
+        assert!(sink.events.is_empty());
+        let keys = InputAction::Key {
+            keys: vec!["CTRL".to_string(), "S".to_string()],
+        };
+        let result = execute_action_with(
+            &keys,
+            None,
+            10,
+            target_bounds(),
+            &mut state,
+            &mut sink,
+            &|| false,
+        );
+        assert_eq!(
+            result,
+            Err("target window is not in the foreground".to_string())
+        );
+        assert!(sink.events.is_empty());
     }
 
     #[test]

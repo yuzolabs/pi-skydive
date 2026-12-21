@@ -28,6 +28,14 @@ const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 const SW_RESTORE: i32 = 9;
 const MONITOR_POLL_MS: u64 = 20;
+const GA_ROOT: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Point {
+    x: i32,
+    y: i32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -89,6 +97,9 @@ unsafe extern "system" {
     fn IsIconic(hwnd: Hwnd) -> Bool;
     fn MoveWindow(hwnd: Hwnd, x: i32, y: i32, width: i32, height: i32, repaint: Bool) -> Bool;
     fn GetWindowRect(hwnd: Hwnd, rect: *mut WinRect) -> Bool;
+    fn WindowFromPoint(point: Point) -> Hwnd;
+    fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
+    fn GetForegroundWindow() -> Hwnd;
 }
 
 struct MonitorState {
@@ -142,7 +153,6 @@ pub fn enable_monitor() {
 pub fn disable_monitor() {
     if let Ok(mut state) = monitor().lock() {
         state.enabled = false;
-        state.stop_reason = None;
     }
 }
 
@@ -158,6 +168,9 @@ pub fn take_stop_reason() -> Option<&'static str> {
 }
 
 pub fn stop_requested() -> bool {
+    if super::emergency_stop_requested() {
+        return true;
+    }
     match monitor().lock() {
         Ok(state) => state.stop_reason.is_some(),
         Err(_) => false,
@@ -391,6 +404,35 @@ impl InputSink for WindowsInputSink {
         };
         if !resized {
             return Err(format!("window {hwnd} could not be resized"));
+        }
+        Ok(())
+    }
+
+    fn check_pointer_target(&mut self, x: i32, y: i32, hwnd: i64) -> Result<(), String> {
+        let point = Point { x, y };
+        // SAFETY: WindowFromPoint accepts a POINT value and returns the window at that point or null.
+        let under = unsafe { WindowFromPoint(point) };
+        if under.is_null() {
+            return Err("no window is under the pointer".to_string());
+        }
+        // SAFETY: GetAncestor accepts any HWND and returns the root ancestor or null.
+        let root = unsafe { GetAncestor(under, GA_ROOT) };
+        let root_value = if root.is_null() {
+            under as usize as i64
+        } else {
+            root as usize as i64
+        };
+        if root_value != hwnd {
+            return Err("pointer is over a different window".to_string());
+        }
+        Ok(())
+    }
+
+    fn ensure_foreground(&mut self, hwnd: i64) -> Result<(), String> {
+        // SAFETY: GetForegroundWindow returns the foreground window or null.
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground as usize as i64 != hwnd {
+            return Err("target window is not in the foreground".to_string());
         }
         Ok(())
     }

@@ -570,7 +570,7 @@ impl NativeSession {
                         return vec![self.error_response(&command_id, "invalid_message", &message)];
                     }
                 };
-                match input::execute_action(&action, Some(&current), hwnd) {
+                match input::execute_action(&action, Some(&current), hwnd, current.window.bounds) {
                     Ok(()) => {
                         if let Some(transition) = target_transition {
                             self.commit_target(transition, permission_generation);
@@ -719,6 +719,12 @@ pub fn run_stdio() -> std::io::Result<()> {
         for line in reader.lines() {
             match line {
                 Ok(line) => {
+                    let emergency_stop = parse_object(&line).ok().is_some_and(|object| {
+                        string_field(&object, "kind") == Some("emergency_stop")
+                    });
+                    if emergency_stop {
+                        input::request_emergency_stop();
+                    }
                     if sender.send(line).is_err() {
                         break;
                     }
@@ -747,7 +753,12 @@ pub fn run_stdio() -> std::io::Result<()> {
                 should_exit = should_exit || outgoing.exit_after;
             }
         }
-        if let Some(reason) = input::take_stop_reason()
+        let stop_reason = if input::take_emergency_stop() {
+            Some("emergency_stop")
+        } else {
+            input::take_stop_reason()
+        };
+        if let Some(reason) = stop_reason
             && let Some(outgoing) = session.handle_physical_stop(reason)
         {
             stdout.write_all(outgoing.line.as_bytes())?;
