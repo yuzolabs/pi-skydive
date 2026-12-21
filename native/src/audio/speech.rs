@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::aec::PlaybackReference;
 use super::pipeline::{Language, RecognitionResult};
 use super::playback::{AudioPlayer, default_audio_player};
 use super::resample::normalize_to_16k_mono;
@@ -152,6 +153,7 @@ struct PlaybackJob {
     synthesizer: Arc<dyn SpeechSynthesizer>,
     player: Arc<dyn AudioPlayer>,
     cancel: Arc<AtomicBool>,
+    reference: PlaybackReference,
 }
 
 pub struct SpeechRuntime {
@@ -171,6 +173,7 @@ pub struct SpeechRuntime {
     cancel_handle: PlaybackCancel,
     playback_active: Arc<AtomicBool>,
     synth_signature: Option<SynthSignature>,
+    reference: PlaybackReference,
 }
 
 impl Default for SpeechRuntime {
@@ -236,12 +239,19 @@ impl SpeechRuntime {
                     if job.cancel.load(Ordering::SeqCst) {
                         continue;
                     }
+                    let position = Arc::new(AtomicU64::new(0));
+                    job.reference.start_with_position(
+                        job.playback_id,
+                        pcm.clone(),
+                        Arc::clone(&position),
+                    );
                     worker_playing.store(true, Ordering::SeqCst);
                     let _ = playback_event.send(SpeechEvent::PlaybackStarted {
                         playback_id: job.playback_id,
                     });
-                    let play_result = job.player.play(&pcm, &job.cancel);
+                    let play_result = job.player.play(&pcm, &job.cancel, &position);
                     worker_playing.store(false, Ordering::SeqCst);
+                    job.reference.stop(job.playback_id);
                     match play_result {
                         Ok(()) if job.cancel.load(Ordering::SeqCst) => {
                             let _ = playback_event.send(SpeechEvent::PlaybackCancelled {
@@ -281,6 +291,7 @@ impl SpeechRuntime {
             cancel_handle: PlaybackCancel::default(),
             playback_active,
             synth_signature: None,
+            reference: PlaybackReference::new(),
         }
     }
 
@@ -297,6 +308,10 @@ impl SpeechRuntime {
 
     pub fn playback_active_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.playback_active)
+    }
+
+    pub fn set_playback_reference(&mut self, reference: PlaybackReference) {
+        self.reference = reference;
     }
 
     pub fn configure(&mut self, config: SpeechConfig) -> SpeechStatus {
@@ -450,6 +465,7 @@ impl SpeechRuntime {
                 synthesizer,
                 player: engines.player.clone(),
                 cancel,
+                reference: self.reference.clone(),
             })
             .map_err(|_| "speech runtime is stopped".to_string())?;
         Ok(playback_id)
@@ -459,6 +475,7 @@ impl SpeechRuntime {
         if let Some((playback_id, flag)) = self.active_playback.take() {
             flag.store(true, Ordering::SeqCst);
             self.cancel_handle.clear(&flag);
+            self.reference.stop(playback_id);
             self.pending_events
                 .push(SpeechEvent::PlaybackCancelled { playback_id });
         }
@@ -1001,7 +1018,7 @@ impl SpeechSynthesizer for PiperCliSynthesizer {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1052,7 +1069,12 @@ mod tests {
     }
 
     impl AudioPlayer for FakePlayer {
-        fn play(&self, pcm: &[i16], cancel: &Arc<AtomicBool>) -> Result<(), String> {
+        fn play(
+            &self,
+            pcm: &[i16],
+            cancel: &Arc<AtomicBool>,
+            _position: &Arc<AtomicU64>,
+        ) -> Result<(), String> {
             let _ = self.played.send(pcm.to_vec());
             if self.block {
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -1217,6 +1239,43 @@ mod tests {
             | SpeechEvent::PlaybackError { playback_id, .. } => *playback_id == second,
             SpeechEvent::Recognition { .. } => true,
         }));
+    }
+
+    struct ReferencePlayer {
+        reference: crate::audio::aec::PlaybackReference,
+        active_seen: mpsc::Sender<bool>,
+    }
+
+    impl AudioPlayer for ReferencePlayer {
+        fn play(
+            &self,
+            _pcm: &[i16],
+            _cancel: &Arc<AtomicBool>,
+            _position: &Arc<AtomicU64>,
+        ) -> Result<(), String> {
+            let _ = self.active_seen.send(self.reference.is_active());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn playback_sets_the_echo_reference_and_keeps_a_tail() {
+        let reference = crate::audio::aec::PlaybackReference::new();
+        let (active_seen, active_rx) = mpsc::channel();
+        let mut runtime = SpeechRuntime::with_engines(SpeechEngines {
+            recognizer: None,
+            synthesizer: Some(Arc::new(FakeSynthesizer)),
+            player: Arc::new(ReferencePlayer {
+                reference: reference.clone(),
+                active_seen,
+            }),
+        });
+        runtime.set_playback_reference(reference.clone());
+        runtime.speak("hello".to_string(), None).expect("speak");
+        let events = collect_events(&mut runtime);
+        assert!(events.contains(&SpeechEvent::PlaybackFinished { playback_id: 1 }));
+        assert!(active_rx.recv().expect("played"));
+        assert!(reference.is_active());
     }
 
     #[test]

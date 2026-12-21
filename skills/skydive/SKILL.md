@@ -25,7 +25,7 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 ## 現在の機能範囲
 
 - ネイティブヘルパーは Windows のウィンドウ列挙、ディスプレイと DPI 情報、Cua Driver 経由の UI Automation 観察、クリック透過 HUD（枠・矢印・ラベル）を実装済み。HUD はウィンドウ移動に追従し、最小化・非表示・Cloaked・リサイズ・対象消失時は破棄する。
-- デスクトップと専用ブラウザの実操作は統合済み。ネイティブヘルパーでライブ音声キャプチャとリアルタイム VAD（`native/src/audio/`）、ローカル音声認識・音声合成・再生ランタイム（`native/src/audio/speech.rs`、`native/src/audio/playback.rs`）を実装済み。音声イベントで駆動できる割り込み・一時停止制御と状態機械（`src/voice/interruption.ts`）も実装済み。一方、音声コマンド（`/skydive voice ...`）、Silero ONNX 統合、Pi 音声会話統合、自動資産解決および署名済み資産検証との接続はまだ未実装。
+- デスクトップと専用ブラウザの実操作は統合済み。ネイティブヘルパーでライブ音声キャプチャとリアルタイム VAD（`native/src/audio/`）、エコーキャンセラー（`native/src/audio/aec.rs`）によるバージイン、ローカル音声認識・音声合成・再生ランタイム（`native/src/audio/speech.rs`、`native/src/audio/playback.rs`）を実装済み。音声イベントで駆動できる割り込み・一時停止制御と状態機械（`src/voice/interruption.ts`）も実装済み。一方、音声コマンド（`/skydive voice ...`）、Silero ONNX 統合、Pi 音声会話統合、自動資産解決および署名済み資産検証との接続はまだ未実装。
 - 承認制御（`src/approval/`）と共通操作ゲート（`src/operation/`）を実装済み。承認モードやフル操作モードへの昇格はモデルが呼べるツールとして公開せず、`/skydive mode` のみで切り替える。
 
 ## ツール一覧
@@ -75,16 +75,18 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 - `capture.rs`: Windows winmm `waveIn` による 16kHz モノラル i16 のキャプチャ、入力デバイス列挙、既定デバイス解決を行う。キャプチャスレッドは停止・破棄時にデバイスを解放し、エラーはキャプチャエラーとして送出する。
 - `ring.rs`: サンプルのリングバッファを提供する。
 - `resample.rs`: 16kHz モノラルへのフォーマット正規化を行う。
-- `voice.rs`: `VoiceRuntime` として 512 サンプルフレームの VAD 処理、プレロールバッファ、発話の保持、音声イベント、音声エラー処理を扱う。リアルタイム VAD はリポジトリ内のエネルギー VAD（`EnergyVad` / `VoiceActivityGate`）を使用しており、Silero ONNX 統合は未実装。
+- `aec.rs`: `EchoCanceller`（NLMS 適応フィルタ、デフォルト 1024 タップ、ステップサイズ 0.5、ダブルトーク比 0.5。近端発話検出中は適応を凍結し、非有限値を検出した場合はフィルタをリセットして失敗状態にする）と、`PlaybackReference`（再生 ID 単位でスコープされ、キャプチャフレームごとに進む共有再生参照バッファ）を提供する。
+- `voice.rs`: `VoiceRuntime` として 512 サンプルフレームの VAD 処理、プレロールバッファ、発話の保持、音声イベント、音声エラー処理を扱う。リアルタイム VAD はリポジトリ内のエネルギー VAD（`EnergyVad` / `VoiceActivityGate`）を使用しており、Silero ONNX 統合は未実装。`SpeechRuntime` と同じ `PlaybackReference` を共有する。再生中に AEC が有効な場合は参照バッファでマイクフレームをクリーニングし、4 フレームのウォームアップ中はプレロールバッファを満たしつつ（発話頭を保持）VAD を抑制した後、クリーニング済みフレームで VAD を実行して近端発話で `speech_started`（バージイン）を発火させる。AEC が無効または失敗した場合は、再生中とループバックテール中の VAD を抑制するフォールバックに切り替え、自己エコーによる誤割り込みを防ぐ。
 - マイクは音声キャプチャが有効な間だけ開き、`voice_stop`、`shutdown`、停止イベント、セッション破棄で解放する。マイク切断などのキャプチャエラー時はキャプチャを停止し、`audio_error` を送出する。
 - 本実装では音声データを永続化せず、外部にも送信しない。
-- 拡張ランタイムは `audio_error` を受け取ると音声モードと操作を停止して最終承認モードへ戻し、ユーザーに通知する。`speech_started` / `speech_final` は割り込み制御へ転送し、`speech_final` は `text` が存在する場合のみ発話処理を起動する。
+- 拡張ランタイムは `audio_error` を受け取ると音声モードと操作を停止して最終承認モードへ戻し、ユーザーに通知する。`speech_started` / `speech_final` は割り込み制御へ転送し、`speech_final` は `text` が存在する場合のみ発話処理を起動する。`speech_started` 発生時はネイティブセッションが再生中の音声をキャンセルして `playback_cancelled` を送出し、拡張ランタイムも `cancel_speech` を送信して従来どおり操作を一時停止する。
+- 単体テストでは合成エコーと近端発話を使用している。実機のスピーカーやヘッドセットでの検証（AEC の効果、自己エコーによる誤割り込み、バージイン遅延）はこの環境では未実施。
 - 音声コマンド（`/skydive voice ...`）および Pi 会話統合は未実装。
 
 ## ローカル音声認識・音声合成と再生（`native/src/audio/`）
 
 - `playback.rs`: Windows winmm `waveOut` による 16kHz モノラル PCM の再生と、`waveOutReset` によるキャンセルを行う。非 Windows 環境ではエラーを返す。
-- `speech.rs`: `SpeechRuntime`、`SpeechRecognizer` / `SpeechSynthesizer` トレイト、WAV のエンコード/デコード、日本語文字に基づく `detect_language` ヒューリスティックを実装する。`WhisperCliRecognizer` は発話ごとに一時 WAV を作成して `whisper-cli.exe` を呼び出し、`PiperCliSynthesizer` は発話ごとに一時 WAV を作成して Piper CLI を呼び出す。バックグラウンド認識スレッドと、古い再生イベントを破棄しつつ新規 `speak` で前の再生をキャンセルするバックグラウンド再生スレッドを持つ。
+- `speech.rs`: `SpeechRuntime`、`SpeechRecognizer` / `SpeechSynthesizer` トレイト、WAV のエンコード/デコード、日本語文字に基づく `detect_language` ヒューリスティックを実装する。`WhisperCliRecognizer` は発話ごとに一時 WAV を作成して `whisper-cli.exe` を呼び出し、`PiperCliSynthesizer` は発話ごとに一時 WAV を作成して Piper CLI を呼び出す。バックグラウンド認識スレッドと、古い再生イベントを破棄しつつ新規 `speak` で前の再生をキャンセルするバックグラウンド再生スレッドを持つ。再生開始時に共有 `PlaybackReference` を開始し、完了・キャンセル・エラー時に停止する。新規 `speak` または `cancel_playback` は直前の参照バッファも停止する。
 - 資産パスは `speech_configure` コマンドで外部から指定する。自動資産解決および署名済み資産検証との接続は未実装。
 - `voice_stop`、停止イベント、`shutdown`、セッション破棄は再生をキャンセルする。
 - 拡張ランタイムは `configureSpeech`、`speechStatus`、`speak`、`cancelSpeech` を提供する。再生開始は `Speaking` 状態へ、終了・キャンセルは `Listening` 状態へ戻り、再生エラーは操作を停止せずに警告を通知する。
@@ -128,9 +130,9 @@ Cua Driver は環境変数 `SKYDIVE_CUA_DRIVER` または `CUA_DRIVER_PATH`、�
 - ネイティブヘルパーは `interrupt` コマンド（理由 `speech_started`）と `resume` コマンドに対応する。`interrupt` は押下中のキー・マウスボタンを解放し、HUD を消去し、`interrupt_generation` を進めて一時停止状態へ移る（監視は維持する）。応答データは `{ interrupt_generation }`。`resume` または `observe` の成功で一時停止状態を解除する。`emergency_stop` と `shutdown` は従来どおりセッションを終了してリソースを解放する。
 - ネイティブヘルパーは音声キャプチャ・VAD 用に以下のコマンドに対応する:
   - `audio_devices`: 入力デバイス一覧 `{ inputs: [{ id, name, is_default }] }` を返す。
-  - `voice_start`: 任意引数 `device_id` を受け取り、マイクを開いて `{ active, device_id?, device_name?, speaking }` を返す。失敗時はエラーコード `audio_failed` を返す。
-  - `voice_stop`: マイクを解放し、現在のステータスを返す。
-  - `voice_status`: 現在のステータスを返す。
+  - `voice_start`: 任意引数 `device_id` と任意の `aec_enabled`（boolean、デフォルト有効）を受け取り、マイクを開いて `{ active, device_id?, device_name?, speaking, aec_active?, barge_in? }` を返す。失敗時はエラーコード `audio_failed` を返す。
+  - `voice_stop`: マイクを解放し、現在のステータス（`aec_active?` / `barge_in?` を含む）を返す。
+  - `voice_status`: 現在のステータス（`aec_active?` / `barge_in?` を含む）を返す。
 - ネイティブヘルパーは音声認識・音声合成・再生用に以下のコマンドに対応する:
   - `speech_configure`: すべて任意の文字列引数 `whisper_bin`、`whisper_model`、`piper_ja_bin`、`piper_ja_model`、`piper_ja_config`、`piper_en_bin`、`piper_en_model`、`piper_en_config`、`appdata_dir`、`recognition_language`（`auto`/`ja`/`en`）、`output_language`（`ja`/`en`）を受け取り、`{ recognition_ready, synthesis_ready, output_language, playback_active }` を返す。
   - `speech_status`: 同じステータスオブジェクト `{ recognition_ready, synthesis_ready, output_language, playback_active }` を返す。

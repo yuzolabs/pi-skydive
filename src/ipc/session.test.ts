@@ -416,6 +416,8 @@ describe("IpcSession voice events and commands", () => {
             speaking: false,
             device_id: "input:0",
             device_name: "Mic",
+            aec_active: true,
+            barge_in: true,
           },
         });
         return true;
@@ -438,6 +440,8 @@ describe("IpcSession voice events and commands", () => {
     if (started.kind === "voice_start") {
       expect(started.data.active).toBe(true);
       expect(started.data.device_id).toBe("input:0");
+      expect(started.data.aec_active).toBe(true);
+      expect(started.data.barge_in).toBe(true);
     }
   });
 
