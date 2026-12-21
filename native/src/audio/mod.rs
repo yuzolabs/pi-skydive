@@ -1,8 +1,8 @@
 // The audio pipeline is currently exercised by its unit tests and the offline verification script.
-#![allow(dead_code)]
+#[allow(dead_code)]
+pub mod pipeline;
 
 pub mod capture;
-pub mod pipeline;
 pub mod playback;
 pub mod resample;
 pub mod ring;

@@ -12,14 +12,12 @@ impl SampleRing {
         }
     }
 
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.samples.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.samples.is_empty()
     }

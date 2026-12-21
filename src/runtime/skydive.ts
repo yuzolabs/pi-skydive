@@ -331,6 +331,14 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
   }
 
   handleVoiceAudioError(code: string, message: string): void {
+    if (code === "recognition_failed") {
+      this.voiceController.recognitionFailed();
+      this.notify({
+        message: `Skydive recognition failed: ${message}`,
+        level: "warning",
+      });
+      return;
+    }
     this.voiceController.stop();
     this.stopController.stop("emergency_stop");
     this.notify({
@@ -340,7 +348,12 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
   }
 
   handleVoicePlaybackError(message: string): void {
+    this.voiceController.responseFailed();
     this.notify({ message: `Skydive speech playback failed: ${message}`, level: "warning" });
+  }
+
+  notifyVoiceTurnCompleted(): void {
+    this.voiceController.turnCompleted();
   }
 
   async configureSpeech(config: SpeechConfigureInput): Promise<SpeechStatusData> {
@@ -449,6 +462,9 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     readonly generation: number;
   }): Promise<SpeechFinalOutcome & { readonly reobserved?: boolean }> {
     const outcome = this.voiceController.speechFinal(input);
+    if (outcome.kind === "instruction" && outcome.text.trim().length === 0) {
+      return outcome;
+    }
     if (outcome.kind !== "correction") {
       return outcome;
     }
