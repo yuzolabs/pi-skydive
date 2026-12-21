@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { evaluateLocalTarget, isLocalTarget } from "./targets";
+import { evaluateLocalTarget, isLocalTarget, siteForUrl } from "./targets";
 
 describe("local browser target policy", () => {
   test("allows loopback http and https targets", () => {
@@ -13,8 +13,11 @@ describe("local browser target policy", () => {
     }
   });
 
-  test("allows local files and about:blank", () => {
-    expect(evaluateLocalTarget("file:///C:/temp/page.html").kind).toBe("allow");
+  test("rejects local file urls and allows about:blank", () => {
+    expect(evaluateLocalTarget("file:///C:/temp/page.html")).toEqual({
+      kind: "deny",
+      reason: "unsupported_scheme",
+    });
     expect(evaluateLocalTarget("about:blank").kind).toBe("allow");
   });
 
@@ -47,6 +50,16 @@ describe("local browser target policy", () => {
       kind: "deny",
       reason: "external_target_not_allowed",
     });
-    expect(evaluateLocalTarget("file:///C:/temp/page.html").kind).toBe("allow");
+    expect(evaluateLocalTarget("file:///C:/temp/page.html")).toEqual({
+      kind: "deny",
+      reason: "unsupported_scheme",
+    });
+  });
+
+  test("distinguishes origins including ports and schemes", () => {
+    expect(siteForUrl("http://localhost:3000/a")).toBe("http://localhost:3000");
+    expect(siteForUrl("http://localhost:4000/a")).toBe("http://localhost:4000");
+    expect(siteForUrl("https://localhost:3000/a")).toBe("https://localhost:3000");
+    expect(siteForUrl("file:///C:/temp/a.html")).toBe("");
   });
 });

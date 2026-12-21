@@ -51,41 +51,47 @@ export interface FormField {
   readonly options?: readonly string[];
 }
 
-export interface FormFillRequest {
+export interface OperationAuthorizationFields {
+  readonly important?: boolean;
+  readonly draft?: boolean;
+  readonly guidanceOnly?: boolean;
+  readonly detail?: string;
+}
+
+export interface FormFillRequest extends OperationAuthorizationFields {
   readonly tabId: string;
   readonly fieldId: string;
   readonly value: string;
-  readonly sceneRevision?: number;
+  readonly sceneRevision: number;
 }
 
-export interface FileUploadRequest {
+export interface FileUploadRequest extends OperationAuthorizationFields {
   readonly tabId: string;
   readonly fieldId: string;
   readonly filePath: string;
-  readonly sceneRevision?: number;
+  readonly sceneRevision: number;
 }
 
-export interface FormCheckRequest {
+export interface FormCheckRequest extends OperationAuthorizationFields {
   readonly tabId: string;
   readonly fieldId: string;
   readonly checked: boolean;
-  readonly sceneRevision?: number;
+  readonly sceneRevision: number;
 }
 
-export interface FormSelectRequest {
+export interface FormSelectRequest extends OperationAuthorizationFields {
   readonly tabId: string;
   readonly fieldId: string;
   readonly value: string;
-  readonly sceneRevision?: number;
+  readonly sceneRevision: number;
 }
 
-export interface ElementClickRequest {
+export interface ElementClickRequest extends OperationAuthorizationFields {
   readonly tabId: string;
   readonly nodeId: string;
   readonly sceneRevision: number;
   readonly button?: "left" | "right" | "middle";
   readonly count?: 1 | 2 | 3;
-  readonly important?: boolean;
 }
 
 export class StaleElementError extends Error {
@@ -113,6 +119,9 @@ export interface BrowserAuthorizationRequest {
   readonly url?: string;
   readonly external: boolean;
   readonly important: boolean;
+  readonly draft?: boolean;
+  readonly guidanceOnly?: boolean;
+  readonly detail?: string;
 }
 
 export type BrowserAuthorizationDecision =

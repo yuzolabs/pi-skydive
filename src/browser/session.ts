@@ -1,4 +1,5 @@
 import {
+  awaitWithStop,
   type RetryOptions,
   StopController,
   StopRequestedError,
@@ -23,6 +24,7 @@ import {
   type FormField,
   type FormFillRequest,
   type FormSelectRequest,
+  type OperationAuthorizationFields,
   type PageSnapshot,
   StaleElementError,
   type TabInfo,
@@ -57,6 +59,7 @@ export interface BrowserSessionOptions {
   readonly sharedBrowserRoots?: readonly string[];
   readonly stopTimeoutMs?: number;
   readonly authorizer?: BrowserAuthorizer;
+  readonly stop?: StopController;
 }
 
 const DEFAULT_STOP_TIMEOUT_MS = 3000;
@@ -96,7 +99,8 @@ function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<
 export class BrowserSession {
   private state: BrowserState = "idle";
   private profile: BrowserProfile | null = null;
-  private stopController = new StopController();
+  private stopController: StopController;
+  private readonly sharedStop: StopController | null;
   private readonly inputEnabled: boolean;
   private readonly retryOptions: RetryOptions;
   private readonly sharedBrowserRoots: readonly string[];
@@ -107,6 +111,8 @@ export class BrowserSession {
 
   constructor(options: BrowserSessionOptions) {
     this.options = options;
+    this.sharedStop = options.stop ?? null;
+    this.stopController = options.stop ?? new StopController();
     this.inputEnabled = options.inputEnabled ?? false;
     this.retryOptions = options.retry ?? { attempts: 1, delayMs: 0 };
     this.sharedBrowserRoots = options.sharedBrowserRoots ?? commonSharedBrowserRoots();
@@ -142,7 +148,9 @@ export class BrowserSession {
       return this.blocked(created.reason);
     }
     this.profile = created.profile;
-    this.stopController = new StopController();
+    if (this.sharedStop === null) {
+      this.stopController = new StopController();
+    }
     this.approvedOrigins.clear();
     try {
       await this.options.driver.launch(created.profile);
@@ -182,6 +190,10 @@ export class BrowserSession {
   }
 
   async openLocalTab(url: string): Promise<BrowserResult<TabInfo>> {
+    const disabled = this.inputEnabledBlock();
+    if (disabled !== null) {
+      return disabled;
+    }
     const reason = this.runningBlock();
     if (reason !== null) {
       return this.blocked(reason);
@@ -190,16 +202,34 @@ export class BrowserSession {
     if (target.kind === "deny") {
       return this.blocked(target.reason);
     }
+    const denied = await this.authorize({
+      action: "open_tab",
+      tab: null,
+      url: target.url,
+      external: false,
+      important: false,
+    });
+    if (denied !== null) {
+      return denied;
+    }
+    const stopped = this.runningBlock();
+    if (stopped !== null) {
+      return this.blocked(stopped);
+    }
     try {
       const tab = await withRetry(
-        () => this.options.driver.openTab(target.url, { openedByTask: true }),
+        () =>
+          awaitWithStop(
+            this.options.driver.openTab(target.url, { openedByTask: true }),
+            this.stopController,
+          ),
         this.stopController,
         this.retryOptions,
       );
-      const finalTarget = evaluateLocalTarget(tab.url);
-      if (finalTarget.kind === "deny") {
+      const finalBlock = this.urlBlock(tab.url);
+      if (finalBlock !== null) {
         await this.options.driver.closeTab(tab.tabId).catch(() => undefined);
-        return this.blocked(finalTarget.reason);
+        return this.blocked(finalBlock);
       }
       return { kind: "ok", value: tab };
     } catch (error) {
@@ -208,6 +238,10 @@ export class BrowserSession {
   }
 
   async openTab(url: string): Promise<BrowserResult<TabInfo>> {
+    const disabled = this.inputEnabledBlock();
+    if (disabled !== null) {
+      return disabled;
+    }
     const reason = this.runningBlock();
     if (reason !== null) {
       return this.blocked(reason);
@@ -218,7 +252,11 @@ export class BrowserSession {
     }
     try {
       const tab = await withRetry(
-        () => this.options.driver.openTab(authorized.url, { openedByTask: true }),
+        () =>
+          awaitWithStop(
+            this.options.driver.openTab(authorized.url, { openedByTask: true }),
+            this.stopController,
+          ),
         this.stopController,
         this.retryOptions,
       );
@@ -234,6 +272,10 @@ export class BrowserSession {
   }
 
   async closeTab(tabId: string): Promise<BrowserOutcome> {
+    const disabled = this.inputEnabledBlock();
+    if (disabled !== null) {
+      return disabled;
+    }
     const reason = this.runningBlock();
     if (reason !== null) {
       return this.blocked(reason);
@@ -256,14 +298,18 @@ export class BrowserSession {
       return this.blocked(stopped);
     }
     try {
-      await this.options.driver.closeTab(tabId);
+      await awaitWithStop(this.options.driver.closeTab(tabId), this.stopController);
       return { kind: "ok" };
     } catch (error) {
-      return this.blocked("operation_failed", errorMessage(error));
+      return this.inputBlocked(error);
     }
   }
 
   async activateTab(tabId: string): Promise<BrowserOutcome> {
+    const disabled = this.inputEnabledBlock();
+    if (disabled !== null) {
+      return disabled;
+    }
     const reason = this.runningBlock();
     if (reason !== null) {
       return this.blocked(reason);
@@ -286,14 +332,18 @@ export class BrowserSession {
       return this.blocked(stopped);
     }
     try {
-      await this.options.driver.activateTab(tabId);
+      await awaitWithStop(this.options.driver.activateTab(tabId), this.stopController);
       return { kind: "ok" };
     } catch (error) {
-      return this.blocked("operation_failed", errorMessage(error));
+      return this.inputBlocked(error);
     }
   }
 
   async navigate(tabId: string, url: string): Promise<BrowserOutcome> {
+    const disabled = this.inputEnabledBlock();
+    if (disabled !== null) {
+      return disabled;
+    }
     const reason = this.runningBlock();
     if (reason !== null) {
       return this.blocked(reason);
@@ -308,7 +358,8 @@ export class BrowserSession {
     }
     try {
       await withRetry(
-        () => this.options.driver.navigate(tabId, authorized.url),
+        () =>
+          awaitWithStop(this.options.driver.navigate(tabId, authorized.url), this.stopController),
         this.stopController,
         this.retryOptions,
       );
@@ -341,7 +392,7 @@ export class BrowserSession {
     }
     try {
       const snapshot = await withRetry(
-        () => this.options.driver.snapshot(tabId),
+        () => awaitWithStop(this.options.driver.snapshot(tabId), this.stopController),
         this.stopController,
         this.retryOptions,
       );
@@ -365,19 +416,22 @@ export class BrowserSession {
       return this.blocked(urlBlock);
     }
     try {
-      return { kind: "ok", value: await this.options.driver.listFields(tabId) };
+      return {
+        kind: "ok",
+        value: await awaitWithStop(this.options.driver.listFields(tabId), this.stopController),
+      };
     } catch (error) {
-      return this.blocked("operation_failed", errorMessage(error));
+      return this.retryBlocked(error);
     }
   }
 
   async fillField(request: FormFillRequest): Promise<BrowserOutcome> {
-    const gate = await this.inputGate(request.tabId, "fill", false);
+    const gate = await this.inputGate(request.tabId, "fill", request);
     if (gate !== null) {
       return gate;
     }
     try {
-      await this.options.driver.fillField(request);
+      await awaitWithStop(this.options.driver.fillField(request), this.stopController);
       return { kind: "ok" };
     } catch (error) {
       return this.inputBlocked(error);
@@ -385,12 +439,16 @@ export class BrowserSession {
   }
 
   async uploadFile(request: FileUploadRequest): Promise<BrowserOutcome> {
-    const gate = await this.inputGate(request.tabId, "upload", false);
+    const gate = await this.inputGate(request.tabId, "upload", {
+      ...request,
+      important: true,
+      detail: request.detail ?? request.filePath,
+    });
     if (gate !== null) {
       return gate;
     }
     try {
-      await this.options.driver.uploadFile(request);
+      await awaitWithStop(this.options.driver.uploadFile(request), this.stopController);
       return { kind: "ok" };
     } catch (error) {
       return this.inputBlocked(error);
@@ -398,12 +456,12 @@ export class BrowserSession {
   }
 
   async setChecked(request: FormCheckRequest): Promise<BrowserOutcome> {
-    const gate = await this.inputGate(request.tabId, "check", false);
+    const gate = await this.inputGate(request.tabId, "check", request);
     if (gate !== null) {
       return gate;
     }
     try {
-      await this.options.driver.setChecked(request);
+      await awaitWithStop(this.options.driver.setChecked(request), this.stopController);
       return { kind: "ok" };
     } catch (error) {
       return this.inputBlocked(error);
@@ -411,12 +469,12 @@ export class BrowserSession {
   }
 
   async selectOption(request: FormSelectRequest): Promise<BrowserOutcome> {
-    const gate = await this.inputGate(request.tabId, "select", false);
+    const gate = await this.inputGate(request.tabId, "select", request);
     if (gate !== null) {
       return gate;
     }
     try {
-      await this.options.driver.selectOption(request);
+      await awaitWithStop(this.options.driver.selectOption(request), this.stopController);
       return { kind: "ok" };
     } catch (error) {
       return this.inputBlocked(error);
@@ -424,12 +482,12 @@ export class BrowserSession {
   }
 
   async clickElement(request: ElementClickRequest): Promise<BrowserOutcome> {
-    const gate = await this.inputGate(request.tabId, "click", request.important === true);
+    const gate = await this.inputGate(request.tabId, "click", request);
     if (gate !== null) {
       return gate;
     }
     try {
-      await this.options.driver.clickElement(request);
+      await awaitWithStop(this.options.driver.clickElement(request), this.stopController);
       return { kind: "ok" };
     } catch (error) {
       return this.inputBlocked(error);
@@ -449,6 +507,10 @@ export class BrowserSession {
   }
 
   async cancelDownload(downloadId: string): Promise<BrowserOutcome> {
+    const disabled = this.inputEnabledBlock();
+    if (disabled !== null) {
+      return disabled;
+    }
     const reason = this.runningBlock();
     if (reason !== null) {
       return this.blocked(reason);
@@ -467,11 +529,15 @@ export class BrowserSession {
       return this.blocked(stopped);
     }
     try {
-      await this.options.driver.cancelDownload(downloadId);
+      await awaitWithStop(this.options.driver.cancelDownload(downloadId), this.stopController);
       return { kind: "ok" };
     } catch (error) {
-      return this.blocked("operation_failed", errorMessage(error));
+      return this.inputBlocked(error);
     }
+  }
+
+  private inputEnabledBlock(): BlockedOutcome | null {
+    return this.inputEnabled ? null : this.blocked("input_disabled");
   }
 
   private runningBlock(): BrowserBlockReason | null {
@@ -492,10 +558,11 @@ export class BrowserSession {
   private async inputGate(
     tabId: string,
     action: BrowserActionKind,
-    important: boolean,
+    fields: OperationAuthorizationFields,
   ): Promise<BrowserOutcome | null> {
-    if (!this.inputEnabled) {
-      return this.blocked("input_disabled");
+    const disabled = this.inputEnabledBlock();
+    if (disabled !== null) {
+      return disabled;
     }
     const reason = this.runningBlock();
     if (reason !== null) {
@@ -517,7 +584,10 @@ export class BrowserSession {
       action,
       tab: found.tab,
       external: evaluateLocalTarget(found.tab.url).kind !== "allow",
-      important,
+      important: fields.important === true,
+      ...(fields.draft === true ? { draft: true } : {}),
+      ...(fields.guidanceOnly === true ? { guidanceOnly: true } : {}),
+      ...(fields.detail === undefined ? {} : { detail: fields.detail }),
     });
     if (denied !== null) {
       return denied;
@@ -585,6 +655,20 @@ export class BrowserSession {
   ): Promise<NavigationAuthorization> {
     const local = evaluateLocalTarget(rawUrl);
     if (local.kind === "allow") {
+      const denied = await this.authorize({
+        action,
+        tab,
+        url: local.url,
+        external: false,
+        important: false,
+      });
+      if (denied !== null) {
+        return denied;
+      }
+      const stopped = this.runningBlock();
+      if (stopped !== null) {
+        return this.blocked(stopped);
+      }
       return { kind: "ok", url: local.url };
     }
     if (local.reason !== "external_target_not_allowed") {
@@ -604,6 +688,7 @@ export class BrowserSession {
         url: rawUrl,
         external: true,
         important: true,
+        detail: rawUrl,
       });
       if (denied !== null) {
         return denied;

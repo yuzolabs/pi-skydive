@@ -193,6 +193,7 @@ async function main(): Promise<number> {
       tabId: form.value.tabId,
       fieldId: textField.fieldId,
       value: "hello",
+      sceneRevision: snapshot.value.sceneRevision,
     });
     if (fill.kind !== "ok") {
       console.error("fill failed", fill);
@@ -203,6 +204,7 @@ async function main(): Promise<number> {
       tabId: form.value.tabId,
       fieldId: fileField.fieldId,
       filePath: uploadPath,
+      sceneRevision: snapshot.value.sceneRevision,
     });
     if (upload.kind !== "ok") {
       console.error("upload failed", upload);

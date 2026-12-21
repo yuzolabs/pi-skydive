@@ -18,7 +18,7 @@ export function evaluateLocalTarget(rawUrl: string): LocalTargetDecision {
     if (url.hostname !== "" || url.pathname.startsWith("//")) {
       return { kind: "deny", reason: "external_target_not_allowed" };
     }
-    return { kind: "allow", url: url.toString() };
+    return { kind: "deny", reason: "unsupported_scheme" };
   }
   if (url.protocol === "about:" && url.pathname === "blank") {
     return { kind: "allow", url: url.toString() };
@@ -39,7 +39,10 @@ export function isLocalTarget(rawUrl: string): boolean {
 export function siteForUrl(rawUrl: string): string {
   try {
     const url = new URL(rawUrl);
-    return url.hostname.toLowerCase();
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return "";
+    }
+    return url.origin.toLowerCase();
   } catch {
     return "";
   }
