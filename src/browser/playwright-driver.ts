@@ -8,12 +8,16 @@ import type {
   BrowserProfile,
   DomNode,
   DownloadRecord,
+  ElementClickRequest,
   FileUploadRequest,
+  FormCheckRequest,
   FormField,
   FormFillRequest,
+  FormSelectRequest,
   PageSnapshot,
   TabInfo,
 } from "./types";
+import { StaleElementError } from "./types";
 
 export interface PlaywrightDriverOptions {
   readonly headless?: boolean;
@@ -27,8 +31,16 @@ interface DownloadEntry {
 
 const FIELD_SELECTOR = "input, textarea, select";
 
+function escapeAttribute(value: string): string {
+  return value.replaceAll('"', '\\"');
+}
+
 function fieldSelector(fieldId: string): string {
-  return `[data-skydive-field-id="${fieldId.replaceAll('"', '\\"')}"]`;
+  return `[data-skydive-field-id="${escapeAttribute(fieldId)}"]`;
+}
+
+function nodeSelector(nodeId: string): string {
+  return `[data-skydive-node-id="${escapeAttribute(nodeId)}"]`;
 }
 
 export class PlaywrightBrowserDriver implements BrowserDriver {
@@ -157,14 +169,42 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     const page = this.requirePage(tabId);
     const title = await page.title();
     const aria = await page.locator("body").ariaSnapshot();
-    const dom = await page.evaluate((): DomNode => {
+    const captured = await page.evaluate((): { dom: DomNode; sceneRevision: number } => {
+      const sceneKey = "__skydiveSceneState";
+      const windowRecord = window as unknown as Record<string, { revision: number } | undefined>;
+      let state = windowRecord[sceneKey];
+      if (state === undefined) {
+        const created = { revision: 0 };
+        windowRecord[sceneKey] = created;
+        const observer = new MutationObserver((records) => {
+          for (const record of records) {
+            if (record.type === "attributes") {
+              const name = record.attributeName;
+              if (name === "data-skydive-node-id" || name === "data-skydive-field-id") {
+                continue;
+              }
+            }
+            created.revision += 1;
+            break;
+          }
+        });
+        observer.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          characterData: true,
+        });
+        state = created;
+      }
       let counter = 0;
       const serialize = (node: Node): DomNode | null => {
         if (node.nodeType === Node.ELEMENT_NODE) {
           const element = node as Element;
           const attributes: Record<string, string> = {};
           for (const attribute of Array.from(element.attributes)) {
-            attributes[attribute.name] = attribute.value;
+            if (attribute.name !== "data-skydive-node-id") {
+              attributes[attribute.name] = attribute.value;
+            }
           }
           const children: DomNode[] = [];
           for (const child of Array.from(element.childNodes)) {
@@ -174,8 +214,10 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
             }
           }
           counter += 1;
+          const nodeId = `dom-${counter}`;
+          element.setAttribute("data-skydive-node-id", nodeId);
           return {
-            nodeId: `dom-${counter}`,
+            nodeId,
             tagName: element.tagName.toLowerCase(),
             attributes,
             children,
@@ -198,16 +240,19 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
         return null;
       };
       const root = serialize(document.documentElement);
-      return root ?? { nodeId: "dom-0", tagName: "html", attributes: {}, children: [] };
+      return {
+        dom: root ?? { nodeId: "dom-0", tagName: "html", attributes: {}, children: [] },
+        sceneRevision: state?.revision ?? 0,
+      };
     });
-    const sceneRevision = (this.sceneRevisions.get(tabId) ?? 0) + 1;
+    const sceneRevision = captured.sceneRevision;
     this.sceneRevisions.set(tabId, sceneRevision);
     return {
       tabId,
       url: page.url(),
       title,
       sceneRevision,
-      dom,
+      dom: captured.dom,
       accessibility: parseAriaSnapshot(aria),
     };
   }
@@ -258,12 +303,49 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
 
   async fillField(request: FormFillRequest): Promise<void> {
     const page = this.requirePage(request.tabId);
+    await this.assertSceneRevision(request.tabId, request.sceneRevision);
     await page.locator(fieldSelector(request.fieldId)).fill(request.value);
   }
 
   async uploadFile(request: FileUploadRequest): Promise<void> {
     const page = this.requirePage(request.tabId);
+    await this.assertSceneRevision(request.tabId, request.sceneRevision);
     await page.locator(fieldSelector(request.fieldId)).setInputFiles(request.filePath);
+  }
+
+  async setChecked(request: FormCheckRequest): Promise<void> {
+    const page = this.requirePage(request.tabId);
+    await this.assertSceneRevision(request.tabId, request.sceneRevision);
+    await page.locator(fieldSelector(request.fieldId)).setChecked(request.checked);
+  }
+
+  async selectOption(request: FormSelectRequest): Promise<void> {
+    const page = this.requirePage(request.tabId);
+    await this.assertSceneRevision(request.tabId, request.sceneRevision);
+    await page.locator(fieldSelector(request.fieldId)).selectOption(request.value);
+  }
+
+  async clickElement(request: ElementClickRequest): Promise<void> {
+    const page = this.requirePage(request.tabId);
+    await this.assertSceneRevision(request.tabId, request.sceneRevision);
+    const locator = page.locator(nodeSelector(request.nodeId));
+    if ((await locator.count()) === 0) {
+      throw new StaleElementError(`node ${request.nodeId} was not found in the current DOM`);
+    }
+    await locator.click({
+      button: request.button ?? "left",
+      clickCount: request.count ?? 1,
+    });
+  }
+
+  async navigate(tabId: string, url: string): Promise<void> {
+    const page = this.requirePage(tabId);
+    await page.goto(url, { waitUntil: "load" });
+  }
+
+  async activateTab(tabId: string): Promise<void> {
+    const page = this.requirePage(tabId);
+    await page.bringToFront();
   }
 
   async listDownloads(): Promise<DownloadRecord[]> {
@@ -277,6 +359,23 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     }
     await entry.download.cancel();
     entry.record = { ...entry.record, state: "cancelled" };
+  }
+
+  private async assertSceneRevision(tabId: string, expected: number | undefined): Promise<void> {
+    if (expected === undefined) {
+      return;
+    }
+    const page = this.requirePage(tabId);
+    const current = await page.evaluate((): number => {
+      const state = (window as unknown as Record<string, { revision: number } | undefined>)
+        .__skydiveSceneState;
+      return state?.revision ?? 0;
+    });
+    if (current !== expected) {
+      throw new StaleElementError(
+        `scene revision ${expected} is stale (current revision ${current})`,
+      );
+    }
   }
 
   private requireContext(): BrowserContext {

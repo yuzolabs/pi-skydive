@@ -35,3 +35,24 @@ export function evaluateLocalTarget(rawUrl: string): LocalTargetDecision {
 export function isLocalTarget(rawUrl: string): boolean {
   return evaluateLocalTarget(rawUrl).kind === "allow";
 }
+
+export function siteForUrl(rawUrl: string): string {
+  try {
+    const url = new URL(rawUrl);
+    return url.hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+export function originForUrl(rawUrl: string): string | null {
+  try {
+    const url = new URL(rawUrl);
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return null;
+    }
+    return url.origin;
+  } catch {
+    return null;
+  }
+}

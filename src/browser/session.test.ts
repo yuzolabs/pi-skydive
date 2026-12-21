@@ -2,14 +2,20 @@ import { describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { type BrowserDriver, BrowserSession, type BrowserSessionOptions } from "./session";
-import type {
-  BrowserProfile,
-  DownloadRecord,
-  FileUploadRequest,
-  FormField,
-  FormFillRequest,
-  PageSnapshot,
-  TabInfo,
+import {
+  type BrowserAuthorizationRequest,
+  type BrowserAuthorizer,
+  type BrowserProfile,
+  type DownloadRecord,
+  type ElementClickRequest,
+  type FileUploadRequest,
+  type FormCheckRequest,
+  type FormField,
+  type FormFillRequest,
+  type FormSelectRequest,
+  type PageSnapshot,
+  StaleElementError,
+  type TabInfo,
 } from "./types";
 
 function makeTab(overrides: Partial<TabInfo> & { tabId: string }): TabInfo {
@@ -39,6 +45,11 @@ class FakeDriver implements BrowserDriver {
   readonly filled: FormFillRequest[] = [];
   readonly uploaded: FileUploadRequest[] = [];
   readonly cancelledDownloads: string[] = [];
+  readonly navigated: Array<{ tabId: string; url: string }> = [];
+  readonly activated: string[] = [];
+  readonly clicked: ElementClickRequest[] = [];
+  readonly checked: FormCheckRequest[] = [];
+  readonly selected: FormSelectRequest[] = [];
   tabs: TabInfo[] = [];
   downloads: DownloadRecord[] = [];
   closed = false;
@@ -46,6 +57,8 @@ class FakeDriver implements BrowserDriver {
   openTabError: Error | null = null;
   openTabFailuresRemaining = 0;
   openTabRedirectUrl: string | null = null;
+  navigateError: Error | null = null;
+  clickError: Error | null = null;
   listTabsDelayMs = 0;
   guard: ((url: string) => boolean) | null = null;
   fields: FormField[] = [];
@@ -117,6 +130,38 @@ class FakeDriver implements BrowserDriver {
     return makeSnapshot(tabId);
   }
 
+  async navigate(tabId: string, url: string): Promise<void> {
+    this.calls.push(`navigate:${tabId}:${url}`);
+    if (this.navigateError !== null) {
+      throw this.navigateError;
+    }
+    this.navigated.push({ tabId, url });
+    this.tabs = this.tabs.map((tab) => (tab.tabId === tabId ? { ...tab, url } : tab));
+  }
+
+  async activateTab(tabId: string): Promise<void> {
+    this.calls.push(`activateTab:${tabId}`);
+    this.activated.push(tabId);
+  }
+
+  async clickElement(request: ElementClickRequest): Promise<void> {
+    this.calls.push(`clickElement:${request.tabId}:${request.nodeId}`);
+    if (this.clickError !== null) {
+      throw this.clickError;
+    }
+    this.clicked.push(request);
+  }
+
+  async setChecked(request: FormCheckRequest): Promise<void> {
+    this.calls.push(`setChecked:${request.tabId}:${request.fieldId}`);
+    this.checked.push(request);
+  }
+
+  async selectOption(request: FormSelectRequest): Promise<void> {
+    this.calls.push(`selectOption:${request.tabId}:${request.fieldId}`);
+    this.selected.push(request);
+  }
+
   async fillField(request: FormFillRequest): Promise<void> {
     this.calls.push("fillField");
     this.filled.push(request);
@@ -154,6 +199,7 @@ function createSession(
       ? {}
       : { sharedBrowserRoots: options.sharedBrowserRoots }),
     ...(options.stopTimeoutMs === undefined ? {} : { stopTimeoutMs: options.stopTimeoutMs }),
+    ...(options.authorizer === undefined ? {} : { authorizer: options.authorizer }),
   });
 }
 
@@ -384,5 +430,218 @@ describe("BrowserSession", () => {
     await session.stop();
     expect(await pending).toEqual({ kind: "blocked", reason: "stopped" });
     expect(driver.filled).toHaveLength(0);
+  });
+});
+
+describe("BrowserSession navigation and authorization", () => {
+  test("navigates a local tab and rejects external navigation without approval", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    const session = createSession(driver);
+    await session.start();
+    expect(await session.navigate("tab-1", "http://localhost:3000/next")).toEqual({ kind: "ok" });
+    expect(driver.navigated).toEqual([{ tabId: "tab-1", url: "http://localhost:3000/next" }]);
+    expect(await session.navigate("tab-1", "https://example.com/")).toEqual({
+      kind: "blocked",
+      reason: "external_target_not_allowed",
+    });
+    expect(driver.navigated).toHaveLength(1);
+  });
+
+  test("asks the authorizer before external navigation and reuses the approved origin", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    const requests: BrowserAuthorizationRequest[] = [];
+    const authorizer: BrowserAuthorizer = async (request) => {
+      requests.push(request);
+      return { kind: "allow" };
+    };
+    const session = createSession(driver, { authorizer });
+    await session.start();
+    expect(await session.navigate("tab-1", "https://example.com/form")).toEqual({ kind: "ok" });
+    expect(requests[0]).toMatchObject({
+      action: "navigate",
+      url: "https://example.com/form",
+      external: true,
+      important: true,
+    });
+    expect(driver.guard?.("https://example.com/other")).toBe(true);
+    expect(driver.guard?.("https://other.example/")).toBe(false);
+    expect(await session.navigate("tab-1", "https://example.com/again")).toEqual({ kind: "ok" });
+    expect(requests).toHaveLength(1);
+  });
+
+  test("blocks external navigation when the authorizer declines", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    const session = createSession(driver, {
+      authorizer: async () => ({ kind: "blocked", reason: "user_declined" }),
+    });
+    await session.start();
+    expect(await session.navigate("tab-1", "https://example.com/")).toEqual({
+      kind: "blocked",
+      reason: "authorization_denied",
+      message: "user_declined",
+    });
+    expect(driver.navigated).toHaveLength(0);
+    expect(driver.guard?.("https://example.com/")).toBe(false);
+  });
+
+  test("opens an external tab only after authorization", async () => {
+    const driver = new FakeDriver();
+    const session = createSession(driver, { authorizer: async () => ({ kind: "allow" }) });
+    await session.start();
+    const opened = await session.openTab("https://example.com/page");
+    expect(opened.kind).toBe("ok");
+    expect(
+      driver.calls.some((call) => call.startsWith("openTab:https://example.com/page:true")),
+    ).toBe(true);
+  });
+
+  test("closes and activates tabs through authorization checks", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" }), makeTab({ tabId: "tab-2" })];
+    const requests: BrowserAuthorizationRequest[] = [];
+    const session = createSession(driver, {
+      authorizer: async (request) => {
+        requests.push(request);
+        return request.action === "activate_tab"
+          ? { kind: "blocked", reason: "denied" }
+          : { kind: "allow" };
+      },
+    });
+    await session.start();
+    expect(await session.closeTab("tab-1")).toEqual({ kind: "ok" });
+    expect(await session.activateTab("tab-2")).toEqual({
+      kind: "blocked",
+      reason: "authorization_denied",
+      message: "denied",
+    });
+    expect(requests.map((request) => request.action)).toEqual(["close_tab", "activate_tab"]);
+    expect(driver.activated).toHaveLength(0);
+  });
+});
+
+describe("BrowserSession element and form input", () => {
+  test("clicks an observed DOM node after authorization and rejects stale references", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    const requests: BrowserAuthorizationRequest[] = [];
+    const session = createSession(driver, {
+      inputEnabled: true,
+      authorizer: async (request) => {
+        requests.push(request);
+        return { kind: "allow" };
+      },
+    });
+    await session.start();
+    expect(
+      await session.clickElement({
+        tabId: "tab-1",
+        nodeId: "dom-2",
+        sceneRevision: 3,
+        important: true,
+      }),
+    ).toEqual({ kind: "ok" });
+    expect(driver.clicked).toEqual([
+      { tabId: "tab-1", nodeId: "dom-2", sceneRevision: 3, important: true },
+    ]);
+    expect(requests[0]).toMatchObject({ action: "click", important: true, external: false });
+    driver.clickError = new StaleElementError("scene changed");
+    expect(
+      await session.clickElement({ tabId: "tab-1", nodeId: "dom-2", sceneRevision: 3 }),
+    ).toEqual({ kind: "blocked", reason: "stale_element", message: "scene changed" });
+  });
+
+  test("blocks element and form actions while input is disabled", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    const session = createSession(driver);
+    await session.start();
+    expect(
+      await session.clickElement({ tabId: "tab-1", nodeId: "dom-1", sceneRevision: 1 }),
+    ).toEqual({ kind: "blocked", reason: "input_disabled" });
+    expect(await session.setChecked({ tabId: "tab-1", fieldId: "f1", checked: true })).toEqual({
+      kind: "blocked",
+      reason: "input_disabled",
+    });
+    expect(await session.selectOption({ tabId: "tab-1", fieldId: "f1", value: "a" })).toEqual({
+      kind: "blocked",
+      reason: "input_disabled",
+    });
+  });
+
+  test("sets checkbox and select values when authorized", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    const session = createSession(driver, { inputEnabled: true });
+    await session.start();
+    expect(
+      await session.setChecked({
+        tabId: "tab-1",
+        fieldId: "f1",
+        checked: true,
+        sceneRevision: 2,
+      }),
+    ).toEqual({ kind: "ok" });
+    expect(await session.selectOption({ tabId: "tab-1", fieldId: "f2", value: "b" })).toEqual({
+      kind: "ok",
+    });
+    expect(driver.checked).toEqual([
+      { tabId: "tab-1", fieldId: "f1", checked: true, sceneRevision: 2 },
+    ]);
+    expect(driver.selected).toEqual([{ tabId: "tab-1", fieldId: "f2", value: "b" }]);
+  });
+
+  test("blocks form input when the authorizer declines", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    const session = createSession(driver, {
+      inputEnabled: true,
+      authorizer: async () => ({ kind: "blocked", reason: "user_declined" }),
+    });
+    await session.start();
+    expect(await session.fillField({ tabId: "tab-1", fieldId: "f1", value: "x" })).toEqual({
+      kind: "blocked",
+      reason: "authorization_denied",
+      message: "user_declined",
+    });
+    expect(driver.filled).toHaveLength(0);
+  });
+
+  test("rechecks stop after authorization resolves", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    const session = createSession(driver, {
+      inputEnabled: true,
+      authorizer: async () => {
+        await new Promise((resolveDelay) => {
+          setTimeout(resolveDelay, 10);
+        });
+        return { kind: "allow" };
+      },
+    });
+    await session.start();
+    const pending = session.setChecked({ tabId: "tab-1", fieldId: "f1", checked: true });
+    await new Promise((resolveDelay) => {
+      setTimeout(resolveDelay, 1);
+    });
+    await session.stop();
+    expect(await pending).toEqual({ kind: "blocked", reason: "stopped" });
+    expect(driver.checked).toHaveLength(0);
+  });
+
+  test("stop aborts a pending navigation retry", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    driver.navigateError = new Error("transient");
+    const session = createSession(driver, { retry: { attempts: 5, delayMs: 60_000 } });
+    await session.start();
+    const pending = session.navigate("tab-1", "http://localhost:3000/next");
+    await new Promise((resolveDelay) => {
+      setTimeout(resolveDelay, 10);
+    });
+    await session.stop();
+    expect(await pending).toEqual({ kind: "blocked", reason: "stopped" });
   });
 });
