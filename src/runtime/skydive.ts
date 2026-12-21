@@ -36,6 +36,7 @@ import {
   type SpeechStartedOutcome,
   VoiceInterruptionController,
   type VoiceSessionState,
+  VoiceUtteranceGenerations,
 } from "../voice/interruption";
 import {
   type BrowserActInput,
@@ -147,6 +148,7 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
   private piSessionId: string | null = null;
   private readonly stopController = new StopController();
   private readonly voiceController = new VoiceInterruptionController();
+  private readonly voiceUtteranceGenerations = new VoiceUtteranceGenerations();
   private readonly gate: OperationGate;
   private readonly browserOperations: BrowserOperations;
   private readonly desktopTransport: DesktopInputTransport;
@@ -333,8 +335,11 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     this.voiceController.responseFinished();
   }
 
-  async handleVoiceSpeechStarted(): Promise<SpeechStartedOutcome> {
+  async handleVoiceSpeechStarted(utteranceId?: number): Promise<SpeechStartedOutcome> {
     const outcome = this.voiceController.speechStarted();
+    if (utteranceId !== undefined) {
+      this.voiceUtteranceGenerations.record(utteranceId, outcome.generation);
+    }
     if (!outcome.interrupted) {
       return outcome;
     }
@@ -420,15 +425,16 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
         this.stopController.stop(normalizeStopReason(state.reason));
         void this.releaseNativeProcess();
       },
-      onSpeechStarted: () => {
-        void this.handleVoiceSpeechStarted();
+      onSpeechStarted: (event) => {
+        void this.handleVoiceSpeechStarted(event.utterance_id);
       },
       onSpeechFinal: (event) => {
+        const generation = this.voiceUtteranceGenerations.take(event.utterance_id);
+        if (generation === undefined) {
+          return;
+        }
         if (event.text !== undefined) {
-          void this.handleVoiceSpeechFinal({
-            text: event.text,
-            generation: this.voiceGeneration,
-          });
+          void this.handleVoiceSpeechFinal({ text: event.text, generation });
         }
       },
       onAudioError: (event) => {
@@ -566,6 +572,7 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     const sessionId = this.piSessionId ?? this.sessionId ?? randomUUID();
     this.stopController.reset();
     this.voiceController.reset();
+    this.voiceUtteranceGenerations.clear();
     this.interruptedTargetHwnd = null;
     this.interruptedBrowserTabId = null;
     this.approvals.beginSession({ sessionId });
@@ -730,6 +737,7 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
 
   async stopOperations(): Promise<void> {
     this.voiceController.stop();
+    this.voiceUtteranceGenerations.clear();
     this.stopController.stop("emergency_stop");
     this.approvals.stop();
     await this.desktopTransport.emergencyStop("emergency_stop");
@@ -799,6 +807,7 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     this.lastBrowserTabId = null;
     this.targetVersions.clear();
     this.voiceController.stop();
+    this.voiceUtteranceGenerations.clear();
     this.stopController.stop("user_stop");
     this.approvals.stop();
     await this.browserOperations.stop();

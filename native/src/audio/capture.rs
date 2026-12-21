@@ -56,6 +56,7 @@ mod windows_capture {
     const WAVE_MAPPER: Uint = 0xFFFF_FFFF;
     const CALLBACK_NULL: usize = 0;
     const WHDR_DONE: Uint = 0x0000_0001;
+    const DRVM_MAPPER_PREFERRED_GET: Uint = 0x4201;
     const TARGET_SAMPLE_RATE: u32 = 16_000;
     const TARGET_CHANNELS: u16 = 1;
     const BUFFER_COUNT: usize = 4;
@@ -101,6 +102,7 @@ mod windows_capture {
     unsafe extern "system" {
         fn waveInGetNumDevs() -> Uint;
         fn waveInGetDevCapsW(device_id: Uint, caps: *mut WaveInCapsW, size: Uint) -> Mmresult;
+        fn waveInMessage(handle: Hwavein, msg: Uint, param1: usize, param2: usize) -> Mmresult;
         fn waveInOpen(
             handle: *mut Hwavein,
             device_id: Uint,
@@ -149,18 +151,37 @@ mod windows_capture {
         Some(String::from_utf16_lossy(&caps.sz_pname[..end]))
     }
 
+    fn preferred_device(count: Uint) -> Option<Uint> {
+        let mut preferred: Uint = 0;
+        let mut status: Uint = 0;
+        // SAFETY: waveInMessage writes to the two provided UINT pointers for WAVE_MAPPER.
+        let result = unsafe {
+            waveInMessage(
+                WAVE_MAPPER as usize as Hwavein,
+                DRVM_MAPPER_PREFERRED_GET,
+                (&raw mut preferred) as usize,
+                (&raw mut status) as usize,
+            )
+        };
+        if result == 0 && preferred < count {
+            Some(preferred)
+        } else {
+            None
+        }
+    }
+
     pub fn enumerate_devices() -> Vec<AudioDeviceInfo> {
         // SAFETY: waveInGetNumDevs takes no pointers and returns the device count.
         let count = unsafe { waveInGetNumDevs() };
-        let default_name = caps_name(WAVE_MAPPER);
+        let preferred = preferred_device(count);
         let mut devices = Vec::new();
         let mut default_assigned = false;
         for index in 0..count {
             let Some(name) = caps_name(index) else {
                 continue;
             };
-            let is_default = if let Some(target) = default_name.as_deref() {
-                !default_assigned && name == target
+            let is_default = if let Some(preferred) = preferred {
+                index == preferred
             } else {
                 !default_assigned
             };

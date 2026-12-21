@@ -1,14 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
 use json::{JsonObject, JsonValue, object_to_json, parse_object};
 
 use crate::audio::capture::{CaptureFactory, default_capture_factory};
-use crate::audio::voice::{VoiceEvent, VoiceRuntime, VoiceStatus};
+use crate::audio::voice::{VoiceEvent, VoiceInterruptHook, VoiceRuntime, VoiceStatus};
 use crate::desktop;
 use crate::hud::HudService;
 use crate::hud::geometry::HudSpec;
@@ -48,8 +48,9 @@ pub struct NativeSession {
     targets: HashMap<String, TargetHistory>,
     seen_commands: HashSet<String>,
     stopped: bool,
-    paused: bool,
+    paused: Arc<AtomicBool>,
     interrupt_counter: Arc<AtomicU64>,
+    operation_active: Arc<AtomicBool>,
     observations: ObservationStore,
     hud: HudService,
     voice: VoiceRuntime,
@@ -67,6 +68,19 @@ impl NativeSession {
     }
 
     pub fn with_voice_factory(factory: Arc<dyn CaptureFactory>) -> Self {
+        let paused = Arc::new(AtomicBool::new(false));
+        let interrupt_counter = Arc::new(AtomicU64::new(0));
+        let operation_active = Arc::new(AtomicBool::new(false));
+        let hook_paused = Arc::clone(&paused);
+        let hook_counter = Arc::clone(&interrupt_counter);
+        let hook_active = Arc::clone(&operation_active);
+        let hook: VoiceInterruptHook = Arc::new(move || {
+            if hook_active.load(Ordering::SeqCst) {
+                hook_counter.fetch_add(1, Ordering::SeqCst);
+                hook_paused.store(true, Ordering::SeqCst);
+                input::release_pressed();
+            }
+        });
         Self {
             session_id: None,
             interrupt_generation: 0,
@@ -75,11 +89,12 @@ impl NativeSession {
             targets: HashMap::new(),
             seen_commands: HashSet::new(),
             stopped: false,
-            paused: false,
-            interrupt_counter: Arc::new(AtomicU64::new(0)),
+            paused,
+            interrupt_counter,
+            operation_active,
             observations: ObservationStore::new(),
             hud: HudService::new(),
-            voice: VoiceRuntime::new(factory),
+            voice: VoiceRuntime::with_hooks(factory, Some(hook)),
         }
     }
 
@@ -293,7 +308,7 @@ impl NativeSession {
             self.seen_commands.insert(command_id.clone());
             if !self.stopped {
                 self.interrupt_generation += 1;
-                self.paused = true;
+                self.paused.store(true, Ordering::SeqCst);
                 self.interrupt_counter.fetch_add(1, Ordering::SeqCst);
                 let _ = self.hud.clear();
                 input::release_pressed();
@@ -309,7 +324,7 @@ impl NativeSession {
             if self.stopped {
                 return vec![self.error_response(&command_id, "stopped", "session is stopped")];
             }
-            self.paused = false;
+            self.paused.store(false, Ordering::SeqCst);
             return vec![self.ok_response(&command_id)];
         }
         if kind == "emergency_stop" {
@@ -493,19 +508,22 @@ impl NativeSession {
                 };
                 let include_image = bool_param(&params, "include_image").unwrap_or(true);
                 let query = string_param(&params, "query");
-                match observation::observe(
+                self.operation_active.store(true, Ordering::SeqCst);
+                let observation_result = observation::observe(
                     target_id,
                     target_version,
                     observation_id,
                     hwnd,
                     include_image,
                     query,
-                ) {
+                );
+                self.operation_active.store(false, Ordering::SeqCst);
+                match observation_result {
                     Ok(result) => {
                         if let Some(transition) = target_transition {
                             self.commit_target(transition, permission_generation);
                         }
-                        self.paused = false;
+                        self.paused.store(false, Ordering::SeqCst);
                         let replaced = self.observations.current(target_id).is_some();
                         let _ = self.observations.insert(result.clone());
                         if replaced
@@ -627,7 +645,7 @@ impl NativeSession {
                 vec![self.ok_response_with_data(&command_id, voice_status_to_json(&status))]
             }
             "desktop_act" => {
-                if self.paused {
+                if self.paused.load(Ordering::SeqCst) {
                     return vec![self.error_response(
                         &command_id,
                         "paused",
@@ -678,13 +696,16 @@ impl NativeSession {
                 let start_counter = self.interrupt_counter.load(Ordering::SeqCst);
                 let counter = Arc::clone(&self.interrupt_counter);
                 let should_stop = move || counter.load(Ordering::SeqCst) != start_counter;
-                match input::execute_action(
+                self.operation_active.store(true, Ordering::SeqCst);
+                let action_result = input::execute_action(
                     &action,
                     Some(&current),
                     hwnd,
                     current.window.bounds,
                     &should_stop,
-                ) {
+                );
+                self.operation_active.store(false, Ordering::SeqCst);
+                match action_result {
                     Ok(()) => {
                         if let Some(transition) = target_transition {
                             self.commit_target(transition, permission_generation);
@@ -711,7 +732,7 @@ impl NativeSession {
         input::disable_monitor();
         self.interrupt_generation += 1;
         self.stopped = true;
-        self.paused = false;
+        self.paused.store(false, Ordering::SeqCst);
         let session_id = self.session_id.clone().unwrap_or_default();
         Outgoing {
             line: object_to_json(&[
@@ -1088,16 +1109,22 @@ mod tests {
         for _ in 0..6 {
             factory.push(crate::audio::capture::CaptureMessage::Frame(silence_frame()));
         }
-        let event_types: Vec<String> = session
-            .poll_voice_events()
-            .into_iter()
-            .map(|outgoing| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut event_types: Vec<String> = Vec::new();
+        while std::time::Instant::now() < deadline
+            && !(event_types.iter().any(|kind| kind == "speech_started")
+                && event_types.iter().any(|kind| kind == "speech_final"))
+        {
+            for outgoing in session.poll_voice_events() {
                 let object = parse_line(&outgoing.line);
-                string_field(&object, "type").unwrap_or("").to_string()
-            })
-            .collect();
+                event_types.push(string_field(&object, "type").unwrap_or("").to_string());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert!(event_types.iter().any(|kind| kind == "speech_started"));
         assert!(event_types.iter().any(|kind| kind == "speech_final"));
+        assert!(!session.paused.load(Ordering::SeqCst));
+        assert!(!session.operation_active.load(Ordering::SeqCst));
 
         let status = session.handle_line(&command("c3", "s1", 0, 0, "obs-1", "voice_status"));
         match response_data(&parse_line(&status[0].line)).get("active") {
@@ -1108,12 +1135,20 @@ mod tests {
         factory.push(crate::audio::capture::CaptureMessage::Error(
             "device unplugged".to_string(),
         ));
-        let errors = session.poll_voice_events();
-        assert!(errors.iter().any(|outgoing| {
-            let object = parse_line(&outgoing.line);
-            string_field(&object, "type") == Some("audio_error")
-                && string_field(&object, "code") == Some("capture_error")
-        }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_error = false;
+        while std::time::Instant::now() < deadline && !saw_error {
+            for outgoing in session.poll_voice_events() {
+                let object = parse_line(&outgoing.line);
+                if string_field(&object, "type") == Some("audio_error")
+                    && string_field(&object, "code") == Some("capture_error")
+                {
+                    saw_error = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw_error);
 
         let stopped = session.handle_line(&command("c4", "s1", 0, 0, "obs-1", "voice_stop"));
         match response_data(&parse_line(&stopped[0].line)).get("active") {
@@ -1136,7 +1171,7 @@ mod tests {
             other => panic!("interrupt response data missing: {other:?}"),
         };
         assert_eq!(integer_field(data, "interrupt_generation"), Some(1));
-        assert!(session.paused);
+        assert!(session.paused.load(Ordering::SeqCst));
         assert!(!session.stopped);
 
         let blocked = session.handle_line(&command("c2", "s1", 1, 1, "obs-1", "desktop_act"));
@@ -1148,7 +1183,7 @@ mod tests {
             string_field(&parse_line(&resumed[0].line), "status"),
             Some("ok")
         );
-        assert!(!session.paused);
+        assert!(!session.paused.load(Ordering::SeqCst));
         let after = session.handle_line(&command("c4", "s1", 1, 1, "obs-1", "desktop_act"));
         assert_ne!(
             string_field(&parse_line(&after[0].line), "error_code"),
