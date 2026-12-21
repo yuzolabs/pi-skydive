@@ -34,6 +34,7 @@ export class IpcError extends Error {
   constructor(
     readonly code: IpcErrorCode,
     message: string,
+    readonly nativeCode?: string,
   ) {
     super(message);
     this.name = "IpcError";
@@ -58,7 +59,7 @@ export type CommandResult =
   | {
       commandId: string;
       status: "ok";
-      kind: "ping" | "show_hud" | "clear_hud" | "emergency_stop" | "shutdown";
+      kind: "ping" | "show_hud" | "clear_hud" | "desktop_act" | "emergency_stop" | "shutdown";
     };
 
 export interface IpcSessionOptions {
@@ -317,6 +318,7 @@ export class IpcSession {
         message.error_code === undefined
           ? (message.error_message ?? "native command failed")
           : `${message.error_code}: ${message.error_message ?? ""}`,
+        message.error_code,
       ),
     );
   }

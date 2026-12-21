@@ -1,11 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use json::{JsonObject, JsonValue, object_to_json, parse_object};
 
 use crate::desktop;
 use crate::hud::HudService;
 use crate::hud::geometry::HudSpec;
+use crate::input;
 use crate::uia::cua;
 use crate::uia::observation::{self, ObservationStore};
 
@@ -222,6 +225,7 @@ impl NativeSession {
                 | "observe"
                 | "show_hud"
                 | "clear_hud"
+                | "desktop_act"
                 | "emergency_stop"
                 | "shutdown"
         ) {
@@ -242,6 +246,8 @@ impl NativeSession {
             self.seen_commands.insert(command_id.clone());
             let _ = self.hud.clear();
             cua::shutdown_driver();
+            input::release_pressed();
+            input::disable_monitor();
             return vec![Outgoing {
                 line: self.ok_response(&command_id).line,
                 exit_after: true,
@@ -342,7 +348,7 @@ impl NativeSession {
                 "permission_generation is older than the current approval generation",
             )];
         }
-        let target_scoped = matches!(kind, "observe" | "show_hud");
+        let target_scoped = matches!(kind, "observe" | "show_hud" | "desktop_act");
         let target_transition = if target_scoped {
             match self.validate_target_command(
                 target_id,
@@ -522,6 +528,63 @@ impl NativeSession {
                 Ok(()) => vec![self.ok_response(&command_id)],
                 Err(message) => vec![self.error_response(&command_id, "hud_failed", &message)],
             },
+            "desktop_act" => {
+                let Some(current) = self.observations.by_id(observation_id).cloned() else {
+                    return vec![self.error_response(
+                        &command_id,
+                        "stale_observation",
+                        "observation is not available",
+                    )];
+                };
+                if current.target_id != target_id {
+                    return vec![self.error_response(
+                        &command_id,
+                        "stale_observation",
+                        "observation belongs to a different target",
+                    )];
+                }
+                let Some(hwnd) = desktop::hwnd_from_target_id(target_id) else {
+                    return vec![self.error_response(
+                        &command_id,
+                        "invalid_target",
+                        "target_id does not identify a window",
+                    )];
+                };
+                let Some(live_window) = desktop::get_window(hwnd).ok() else {
+                    return vec![self.error_response(
+                        &command_id,
+                        "target_missing",
+                        "target window is no longer available",
+                    )];
+                };
+                if live_window.bounds != current.window.bounds {
+                    return vec![self.error_response(
+                        &command_id,
+                        "stale_observation",
+                        "target window moved or resized since the observation",
+                    )];
+                }
+                let action = match input::parse_action(&params) {
+                    Ok(action) => action,
+                    Err(message) => {
+                        return vec![self.error_response(&command_id, "invalid_message", &message)];
+                    }
+                };
+                match input::execute_action(&action, Some(&current), hwnd) {
+                    Ok(()) => {
+                        if let Some(transition) = target_transition {
+                            self.commit_target(transition, permission_generation);
+                        }
+                        vec![self.ok_response(&command_id)]
+                    }
+                    Err(message) if message == "stopped" => {
+                        vec![self.error_response(&command_id, "stopped", "operation was stopped")]
+                    }
+                    Err(message) => {
+                        vec![self.error_response(&command_id, "action_failed", &message)]
+                    }
+                }
+            }
             _ => unreachable!("command kind was validated above"),
         }
     }
@@ -529,6 +592,8 @@ impl NativeSession {
     fn stop_event(&mut self, reason: &str) -> Outgoing {
         let _ = self.hud.clear();
         cua::shutdown_driver();
+        input::release_pressed();
+        input::disable_monitor();
         self.interrupt_generation += 1;
         self.stopped = true;
         let session_id = self.session_id.clone().unwrap_or_default();
@@ -544,6 +609,13 @@ impl NativeSession {
             ]),
             exit_after: false,
         }
+    }
+
+    pub fn handle_physical_stop(&mut self, reason: &str) -> Option<Outgoing> {
+        if self.session_id.is_none() || self.stopped {
+            return None;
+        }
+        Some(self.stop_event(reason))
     }
 
     fn ok_response(&self, command_id: &str) -> Outgoing {
@@ -598,6 +670,8 @@ impl Drop for NativeSession {
     fn drop(&mut self) {
         self.hud.shutdown();
         cua::shutdown_driver();
+        input::release_pressed();
+        input::disable_monitor();
     }
 }
 
@@ -638,27 +712,47 @@ fn integer_field(object: &JsonObject, key: &str) -> Option<i64> {
 }
 
 pub fn run_stdio() -> std::io::Result<()> {
-    let stdin = std::io::stdin();
+    let (sender, receiver) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let reader = stdin.lock();
+        for line in reader.lines() {
+            match line {
+                Ok(line) => {
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
     let mut stdout = std::io::stdout();
     let mut session = NativeSession::new();
-    let mut reader = stdin.lock();
-    let mut line = String::new();
     loop {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            return Ok(());
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            continue;
-        }
+        let trimmed = match receiver.recv_timeout(Duration::from_millis(25)) {
+            Ok(line) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        };
         let mut should_exit = false;
-        for outgoing in session.handle_line(trimmed) {
+        if let Some(trimmed) = trimmed {
+            if trimmed.is_empty() {
+                continue;
+            }
+            for outgoing in session.handle_line(&trimmed) {
+                stdout.write_all(outgoing.line.as_bytes())?;
+                stdout.write_all(b"\n")?;
+                stdout.flush()?;
+                should_exit = should_exit || outgoing.exit_after;
+            }
+        }
+        if let Some(reason) = input::take_stop_reason()
+            && let Some(outgoing) = session.handle_physical_stop(reason)
+        {
             stdout.write_all(outgoing.line.as_bytes())?;
             stdout.write_all(b"\n")?;
             stdout.flush()?;
-            should_exit = should_exit || outgoing.exit_after;
         }
         if should_exit {
             return Ok(());
@@ -1050,6 +1144,17 @@ mod tests {
         let stop = parse_line(&responses[1].line);
         assert_eq!(string_field(&stop, "reason"), Some("emergency_stop"));
         assert_eq!(integer_field(&stop, "interrupt_generation"), Some(6));
+    }
+
+    #[test]
+    fn desktop_act_requires_a_current_observation() {
+        let mut session = NativeSession::new();
+        session.handle_line(&hello());
+        let responses = session.handle_line(&command("c1", "s1", 0, 1, "o1", "desktop_act"));
+        assert_eq!(
+            string_field(&parse_line(&responses[0].line), "error_code"),
+            Some("stale_observation")
+        );
     }
 
     #[test]

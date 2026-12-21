@@ -1,6 +1,7 @@
 mod audio;
 mod desktop;
 mod hud;
+mod input;
 mod ipc;
 mod uia;
 

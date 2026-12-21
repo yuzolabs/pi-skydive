@@ -186,7 +186,7 @@ pub fn hwnd_from_target_id(target_id: &str) -> Option<i64> {
 #[cfg(windows)]
 pub use windows::{
     capture_window, get_window, init_process_dpi_awareness, is_window, list_displays, list_windows,
-    monitor_bounds_for_window, window_bounds, work_area_for_window,
+    monitor_bounds_for_window, virtual_screen_bounds, window_bounds, work_area_for_window,
 };
 
 #[cfg(not(windows))]
