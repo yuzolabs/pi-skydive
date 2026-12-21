@@ -368,6 +368,19 @@ describe("ApprovalController send permission", () => {
     });
   });
 
+  test("does not leak a site granted on one tab to another tab", () => {
+    const controller = startedController();
+    const first = tabTarget({ targetId: "tab:1", site: "public.example" });
+    const second = tabTarget({ targetId: "tab:2", site: "secret.example" });
+    controller.grantSendPermission({ source: "user_button", destination, target: first });
+    controller.grantSendPermission({ source: "user_button", destination, target: second });
+    const moved = tabTarget({ targetId: "tab:1", site: "secret.example" });
+    expect(controller.evaluateSend({ destination, target: moved })).toEqual({
+      kind: "require_send_permission",
+      reason: "different_site",
+    });
+  });
+
   test("does not let an operation approval grant send permission", () => {
     const controller = startedController();
     const target = tabTarget({ targetId: "tab:1", site: "example.test" });

@@ -21,7 +21,7 @@ interface SendPermissionState {
   readonly sessionId: string;
   readonly destination: SendDestination;
   readonly targetIds: Set<string>;
-  readonly sites: Set<string>;
+  readonly sitesByTarget: Map<string, Set<string>>;
 }
 
 interface ImageProvenance {
@@ -278,21 +278,22 @@ export class ApprovalController {
       current.sessionId !== sessionId ||
       !sameDestination(current.destination, input.destination)
     ) {
-      const targetIds = new Set([input.target.targetId]);
-      const sites = new Set<string>();
+      const sitesByTarget = new Map<string, Set<string>>();
       if (input.target.kind === "tab") {
-        sites.add(input.target.site);
+        sitesByTarget.set(input.target.targetId, new Set([input.target.site]));
       }
       this.sendPermission = {
         sessionId,
         destination: copyDestination(input.destination),
-        targetIds,
-        sites,
+        targetIds: new Set([input.target.targetId]),
+        sitesByTarget,
       };
     } else {
       current.targetIds.add(input.target.targetId);
       if (input.target.kind === "tab") {
-        current.sites.add(input.target.site);
+        const sites = current.sitesByTarget.get(input.target.targetId) ?? new Set<string>();
+        sites.add(input.target.site);
+        current.sitesByTarget.set(input.target.targetId, sites);
       }
     }
     this.approveTarget(input.target);
@@ -390,7 +391,8 @@ export class ApprovalController {
     if (target.kind !== "tab") {
       return true;
     }
-    return permission.sites.has(target.site) || implicitTaskTarget;
+    const sites = permission.sitesByTarget.get(target.targetId);
+    return (sites?.has(target.site) ?? false) || implicitTaskTarget;
   }
 
   private approveTarget(target: TargetDescriptor): void {
