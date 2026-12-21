@@ -8,15 +8,54 @@ interface MutableNode {
   readonly children: MutableNode[];
 }
 
+function findClosingQuote(content: string, quoteStart: number): number {
+  for (let index = quoteStart + 1; index < content.length; index += 1) {
+    const character = content[index];
+    if (character === "\\") {
+      index += 1;
+      continue;
+    }
+    if (character === '"') {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function parseQuotedName(content: string, quoteStart: number, quoteEnd: number): string {
+  if (quoteEnd === -1) {
+    return content.slice(quoteStart + 1);
+  }
+  const quoted = content.slice(quoteStart, quoteEnd + 1);
+  try {
+    const parsed: unknown = JSON.parse(quoted);
+    if (typeof parsed === "string") {
+      return parsed;
+    }
+  } catch {
+    // Keep the raw text when the quoted name is not valid JSON.
+  }
+  return content.slice(quoteStart + 1, quoteEnd);
+}
+
 function parseLine(content: string): { role: string; name: string; value?: string } {
-  const colonIndex = content.indexOf(":");
-  const head = colonIndex === -1 ? content : content.slice(0, colonIndex);
-  const value = colonIndex === -1 ? undefined : content.slice(colonIndex + 1).trim();
-  const quoteStart = head.indexOf('"');
-  const quoteEnd = quoteStart === -1 ? -1 : head.indexOf('"', quoteStart + 1);
-  const name = quoteStart !== -1 && quoteEnd !== -1 ? head.slice(quoteStart + 1, quoteEnd) : "";
-  const rolePart = quoteStart === -1 ? head : head.slice(0, quoteStart);
+  const quoteStart = content.indexOf('"');
+  if (quoteStart === -1) {
+    const colonIndex = content.indexOf(":");
+    const head = colonIndex === -1 ? content : content.slice(0, colonIndex);
+    const value = colonIndex === -1 ? undefined : content.slice(colonIndex + 1).trim();
+    const role = head.trim().split(/\s+/)[0] ?? "generic";
+    return value === undefined || value.length === 0
+      ? { role, name: "" }
+      : { role, name: "", value };
+  }
+  const quoteEnd = findClosingQuote(content, quoteStart);
+  const name = parseQuotedName(content, quoteStart, quoteEnd);
+  const rolePart = content.slice(0, quoteStart);
   const role = rolePart.trim().split(/\s+/)[0] ?? "generic";
+  const rest = quoteEnd === -1 ? "" : content.slice(quoteEnd + 1);
+  const colonIndex = rest.indexOf(":");
+  const value = colonIndex === -1 ? undefined : rest.slice(colonIndex + 1).trim();
   return value === undefined || value.length === 0 ? { role, name } : { role, name, value };
 }
 
