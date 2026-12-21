@@ -147,7 +147,8 @@ impl NativeSession {
                 return vec![self.protocol_error("invalid_json", &error.to_string())];
             }
         };
-        match string_field(&object, "type") {
+        let is_emergency_stop = string_field(&object, "kind") == Some("emergency_stop");
+        let responses = match string_field(&object, "type") {
             Some("hello") => self.handle_hello(&object),
             Some("command") => self.handle_command(&object),
             Some(other) => vec![self.protocol_error(
@@ -155,7 +156,11 @@ impl NativeSession {
                 &format!("unsupported message type: {other}"),
             )],
             None => vec![self.protocol_error("invalid_message", "message type is missing")],
+        };
+        if is_emergency_stop {
+            let _ = input::take_emergency_stop();
         }
+        responses
     }
 
     fn handle_hello(&mut self, object: &JsonObject) -> Vec<Outgoing> {
@@ -742,10 +747,9 @@ pub fn run_stdio() -> std::io::Result<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         };
         let mut should_exit = false;
-        if let Some(trimmed) = trimmed {
-            if trimmed.is_empty() {
-                continue;
-            }
+        if let Some(trimmed) = trimmed
+            && !trimmed.is_empty()
+        {
             for outgoing in session.handle_line(&trimmed) {
                 stdout.write_all(outgoing.line.as_bytes())?;
                 stdout.write_all(b"\n")?;
@@ -753,12 +757,7 @@ pub fn run_stdio() -> std::io::Result<()> {
                 should_exit = should_exit || outgoing.exit_after;
             }
         }
-        let stop_reason = if input::take_emergency_stop() {
-            Some("emergency_stop")
-        } else {
-            input::take_stop_reason()
-        };
-        if let Some(reason) = stop_reason
+        if let Some(reason) = input::take_stop_reason()
             && let Some(outgoing) = session.handle_physical_stop(reason)
         {
             stdout.write_all(outgoing.line.as_bytes())?;
@@ -1100,6 +1099,54 @@ mod tests {
         assert_eq!(string_field(&stop, "type"), Some("stop"));
         assert_eq!(string_field(&stop, "reason"), Some("emergency_stop"));
         assert_eq!(integer_field(&stop, "interrupt_generation"), Some(1));
+    }
+
+    #[test]
+    fn emergency_stop_flag_clears_after_command_processing() {
+        let mut session = NativeSession::new();
+        session.handle_line(&hello());
+        input::request_emergency_stop();
+        let rejected = session.handle_line(&command_with(
+            "c1",
+            "s2",
+            "t1",
+            0,
+            0,
+            0,
+            "o1",
+            "emergency_stop",
+        ));
+        assert_eq!(
+            string_field(&parse_line(&rejected[0].line), "error_code"),
+            Some("session_mismatch")
+        );
+        assert!(!input::take_emergency_stop());
+        let still_running = session.handle_line(&command("c2", "s1", 0, 1, "o1", "clear_hud"));
+        assert_eq!(
+            string_field(&parse_line(&still_running[0].line), "status"),
+            Some("ok")
+        );
+        input::request_emergency_stop();
+        let invalid_reason = session.handle_line(
+            r#"{"type":"command","command_id":"c3","session_id":"s1","target_id":"t1","target_version":0,"observation_id":"o1","permission_generation":0,"interrupt_generation":0,"kind":"emergency_stop","params":{"reason":"mystery"}}"#,
+        );
+        assert_eq!(
+            string_field(&parse_line(&invalid_reason[0].line), "error_code"),
+            Some("invalid_message")
+        );
+        assert!(!input::take_emergency_stop());
+        let still_running = session.handle_line(&command("c4", "s1", 0, 1, "o1", "clear_hud"));
+        assert_eq!(
+            string_field(&parse_line(&still_running[0].line), "status"),
+            Some("ok")
+        );
+        input::request_emergency_stop();
+        let accepted = session.handle_line(
+            r#"{"type":"command","command_id":"c5","session_id":"s1","target_id":"t1","target_version":0,"observation_id":"o1","permission_generation":0,"interrupt_generation":0,"kind":"emergency_stop","params":{"reason":"speech_started"}}"#,
+        );
+        let stop = parse_line(&accepted[1].line);
+        assert_eq!(string_field(&stop, "reason"), Some("speech_started"));
+        assert!(!input::take_emergency_stop());
     }
 
     #[test]

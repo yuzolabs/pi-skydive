@@ -431,6 +431,12 @@ impl InputSink for WindowsInputSink {
     fn ensure_foreground(&mut self, hwnd: i64) -> Result<(), String> {
         // SAFETY: GetForegroundWindow returns the foreground window or null.
         let foreground = unsafe { GetForegroundWindow() };
+        if foreground as usize as i64 == hwnd {
+            return Ok(());
+        }
+        self.focus_window(hwnd)?;
+        // SAFETY: GetForegroundWindow returns the foreground window or null.
+        let foreground = unsafe { GetForegroundWindow() };
         if foreground as usize as i64 != hwnd {
             return Err("target window is not in the foreground".to_string());
         }
