@@ -184,45 +184,55 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     this.snapshots.delete(tabId);
   }
 
+  private async ensureScene(page: Page): Promise<void> {
+    await page.evaluate(() => {
+      const sceneKey = "__skydiveSceneState";
+      const windowRecord = window as unknown as Record<string, SceneState | undefined>;
+      if (windowRecord[sceneKey] !== undefined) {
+        return;
+      }
+      const created: SceneState = {
+        revision: 0,
+        docId:
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
+        nodes: {},
+        fields: {},
+      };
+      windowRecord[sceneKey] = created;
+      const observer = new MutationObserver((records) => {
+        for (const record of records) {
+          if (record.type === "attributes") {
+            const name = record.attributeName;
+            if (name === "data-skydive-node-id" || name === "data-skydive-field-id") {
+              continue;
+            }
+          }
+          created.revision += 1;
+          break;
+        }
+      });
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true,
+      });
+    });
+  }
+
   async snapshot(tabId: string): Promise<PageSnapshot> {
     const page = this.requirePage(tabId);
+    await this.ensureScene(page);
     const title = await page.title();
     const aria = await page.locator("body").ariaSnapshot();
     const captured = await page.evaluate(
       (): { dom: DomNode; docId: string; pageRevision: number } => {
         const sceneKey = "__skydiveSceneState";
-        const windowRecord = window as unknown as Record<string, SceneState | undefined>;
-        let state = windowRecord[sceneKey];
+        const state = (window as unknown as Record<string, SceneState | undefined>)[sceneKey];
         if (state === undefined) {
-          const created: SceneState = {
-            revision: 0,
-            docId:
-              typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-                ? crypto.randomUUID()
-                : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
-            nodes: {},
-            fields: {},
-          };
-          windowRecord[sceneKey] = created;
-          const observer = new MutationObserver((records) => {
-            for (const record of records) {
-              if (record.type === "attributes") {
-                const name = record.attributeName;
-                if (name === "data-skydive-node-id" || name === "data-skydive-field-id") {
-                  continue;
-                }
-              }
-              created.revision += 1;
-              break;
-            }
-          });
-          observer.observe(document.documentElement, {
-            childList: true,
-            subtree: true,
-            attributes: true,
-            characterData: true,
-          });
-          state = created;
+          throw new Error("scene state was not initialized");
         }
         const activeState = state;
         const nodeSignature = (element: Element): string => {
@@ -279,6 +289,33 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
           }
           return null;
         };
+        const fieldSignature = (element: Element): string => {
+          const tag = element.tagName.toLowerCase();
+          const type =
+            tag === "input" ? (element.getAttribute("type") ?? "text").toLowerCase() : tag;
+          const label =
+            element.getAttribute("aria-label") ??
+            element.getAttribute("placeholder") ??
+            element.getAttribute("name") ??
+            "";
+          const value =
+            "value" in element && typeof element.value === "string" ? element.value : "";
+          const checked =
+            "checked" in element && typeof element.checked === "boolean"
+              ? String(element.checked)
+              : "";
+          const selectedIndex =
+            "selectedIndex" in element && typeof element.selectedIndex === "number"
+              ? String(element.selectedIndex)
+              : "";
+          return `${tag}|${type}|${label}|${value}|${checked}|${selectedIndex}`;
+        };
+        for (const element of Array.from(document.querySelectorAll("[data-skydive-field-id]"))) {
+          const fieldId = element.getAttribute("data-skydive-field-id");
+          if (fieldId !== null) {
+            activeState.fields[fieldId] = fieldSignature(element);
+          }
+        }
         const root = serialize(document.documentElement);
         return {
           dom: root ?? { nodeId: "dom-0", tagName: "html", attributes: {}, children: [] },
@@ -307,18 +344,12 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
 
   async listFields(tabId: string): Promise<FormField[]> {
     const page = this.requirePage(tabId);
+    await this.ensureScene(page);
     return page.evaluate((selector): FormField[] => {
       const sceneKey = "__skydiveSceneState";
-      const windowRecord = window as unknown as Record<string, SceneState | undefined>;
-      let state = windowRecord[sceneKey];
+      const state = (window as unknown as Record<string, SceneState | undefined>)[sceneKey];
       if (state === undefined) {
-        state = {
-          revision: 0,
-          docId: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
-          nodes: {},
-          fields: {},
-        };
-        windowRecord[sceneKey] = state;
+        throw new Error("scene state was not initialized");
       }
       const activeState = state;
       const fieldSignature = (element: Element): string => {

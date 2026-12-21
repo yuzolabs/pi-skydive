@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PlaywrightBrowserDriver } from "../src/browser/playwright-driver";
 import { BrowserSession } from "../src/browser/session";
+import type { DomNode } from "../src/browser/types";
 
 const LAUNCH_LIMIT_MS = 5000;
 const SAMPLES = 10;
@@ -24,6 +25,19 @@ function findBrowserExecutable(): string | null {
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
       return candidate;
+    }
+  }
+  return null;
+}
+
+function findNodeByTag(node: DomNode, tagName: string): DomNode | null {
+  if (node.tagName === tagName) {
+    return node;
+  }
+  for (const child of node.children) {
+    const found = findNodeByTag(child, tagName);
+    if (found !== null) {
+      return found;
     }
   }
   return null;
@@ -71,7 +85,7 @@ async function startServer(): Promise<{ url: string; close: () => void }> {
     if (path === "/form") {
       response.setHeader("Content-Type", "text/html; charset=utf-8");
       response.end(
-        '<!doctype html><html><head><title>form</title></head><body><h1>Form</h1><label for="name">Name</label><input id="name" name="name" aria-label="Name" required><input type="file" name="file" aria-label="File"></body></html>',
+        '<!doctype html><html><head><title>form</title></head><body><h1>Form</h1><label for="name">Name</label><input id="name" name="name" aria-label="Name" required><input type="file" name="file" aria-label="File"><button id="mutate">Mutate</button><script>document.getElementById("mutate").addEventListener("click", () => { const p = document.createElement("p"); p.textContent = "mutated"; document.body.appendChild(p); });</script></body></html>',
       );
       return;
     }
@@ -211,13 +225,77 @@ async function main(): Promise<number> {
       await second.stop();
       return 1;
     }
-    console.log("form fill and file upload: ok");
+    const refreshed = await second.snapshot(form.value.tabId);
+    if (refreshed.kind !== "ok") {
+      console.error("refreshed snapshot failed", refreshed);
+      await second.stop();
+      return 1;
+    }
+    const refill = await second.fillField({
+      tabId: form.value.tabId,
+      fieldId: textField.fieldId,
+      value: "hello again",
+      sceneRevision: refreshed.value.sceneRevision,
+    });
+    if (refill.kind !== "ok") {
+      console.error("refill after snapshot failed", refill);
+      await second.stop();
+      return 1;
+    }
+    console.log("form fill and file upload: ok; snapshot refreshes field signatures");
+
+    const freshForm = await second.openLocalTab(`${server.url}/form`);
+    if (freshForm.kind !== "ok") {
+      console.error("fresh form navigation failed", freshForm);
+      await second.stop();
+      return 1;
+    }
+    const freshFields = await second.listFields(freshForm.value.tabId);
+    if (freshFields.kind !== "ok" || freshFields.value.length === 0) {
+      console.error("listFields before snapshot failed", freshFields);
+      await second.stop();
+      return 1;
+    }
+    const freshSnapshot = await second.snapshot(freshForm.value.tabId);
+    if (freshSnapshot.kind !== "ok") {
+      console.error("snapshot after listFields failed", freshSnapshot);
+      await second.stop();
+      return 1;
+    }
+    const mutateButton = findNodeByTag(freshSnapshot.value.dom, "button");
+    if (mutateButton === null) {
+      console.error("mutate button was not found in the snapshot");
+      await second.stop();
+      return 1;
+    }
+    const clicked = await second.clickElement({
+      tabId: freshForm.value.tabId,
+      nodeId: mutateButton.nodeId,
+      sceneRevision: freshSnapshot.value.sceneRevision,
+    });
+    if (clicked.kind !== "ok") {
+      console.error("mutate button click failed", clicked);
+      await second.stop();
+      return 1;
+    }
+    const staleClick = await second.clickElement({
+      tabId: freshForm.value.tabId,
+      nodeId: mutateButton.nodeId,
+      sceneRevision: freshSnapshot.value.sceneRevision,
+    });
+    if (staleClick.kind !== "blocked" || staleClick.reason !== "stale_element") {
+      console.error("scene mutation was not detected after listFields first", staleClick);
+      await second.stop();
+      return 1;
+    }
+    console.log("scene observer installed when listFields runs first: ok");
     await second.stop();
 
     const guardSession = new BrowserSession({
       driver: new PlaywrightBrowserDriver({ headless: true, executablePath }),
       profileBaseDir,
       profileId: "guard",
+      inputEnabled: true,
     });
     activeSessions.push(guardSession);
     const guardStart = await guardSession.start();
@@ -256,6 +334,7 @@ async function main(): Promise<number> {
       driver: new PlaywrightBrowserDriver({ headless: true, executablePath }),
       profileBaseDir,
       profileId: "download",
+      inputEnabled: true,
     });
     activeSessions.push(downloadSession);
     const downloadStart = await downloadSession.start();
