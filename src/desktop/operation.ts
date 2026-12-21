@@ -63,9 +63,11 @@ export function desktopOperationRequest(
     case "key":
       kind = classifyKeys(action.keys);
       break;
+    case "text":
+      kind = /[\r\n]/.test(action.text) ? "send" : "normal";
+      break;
     case "mouse_move":
     case "scroll":
-    case "text":
     case "window_focus":
     case "window_move":
     case "window_resize":

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Value } from "typebox/value";
+import { ApprovalController } from "../approval/controller";
 import type { TargetDescriptor } from "../approval/types";
 import { type BrowserDriver, BrowserSession } from "../browser/session";
 import type {
@@ -32,6 +33,7 @@ import {
 import { createDesktopToolSpecs } from "../tools/desktop";
 import { createOperationToolSpecs } from "../tools/operation";
 import { type DesktopToolRegistrar, registerDesktopTools } from "../tools/register";
+import { reportSettings } from "./report";
 
 const windowInfo = {
   target_id: "window:10",
@@ -307,7 +309,7 @@ describe("SkydiveRuntime approval wiring", () => {
     const messages: string[] = [];
     const runtime = new SkydiveRuntime((notification) => messages.push(notification.message));
     runtime.setDestination({ providerId: "openai", modelId: "gpt-test" });
-    runtime.settings();
+    reportSettings(runtime);
     const message = messages.at(-1) ?? "";
     expect(message).toContain("approval_mode=final_approval");
     expect(message).toContain("send_permission=none");
@@ -571,6 +573,92 @@ describe("SkydiveRuntime operation wiring", () => {
     expect(stops).toContain("emergency_stop");
   });
 
+  test("lists tabs and downloads without an operation approval prompt", async () => {
+    const { runtime } = createRuntimeWithBrowser();
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    runtime.setDestination({ providerId: "openai", modelId: "gpt-test" });
+    const prompts: string[] = [];
+    runtime.setApprovalPrompt({
+      async confirm(title) {
+        prompts.push(title);
+        return true;
+      },
+      async select() {
+        return undefined;
+      },
+    });
+    await runtime.browserTabs({ action: "list" });
+    await runtime.browserObserve({ action: "list_downloads" });
+    expect(prompts).toEqual([]);
+  });
+
+  test("requires operation approval and send permission before opening an external tab", async () => {
+    const { runtime, driver } = createRuntimeWithBrowser();
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    runtime.setDestination({ providerId: "openai", modelId: "gpt-test" });
+    const titles: string[] = [];
+    const messages: string[] = [];
+    runtime.setApprovalPrompt({
+      async confirm(title, message) {
+        titles.push(title);
+        messages.push(message);
+        return true;
+      },
+      async select() {
+        return undefined;
+      },
+    });
+    await runtime.browserTabs({ action: "open", url: "https://external.example/page" });
+    expect(driver.tabs).toHaveLength(1);
+    expect(titles).toContain("操作の承認");
+    expect(titles).toContain("送信許可");
+    expect(messages.some((message) => message.includes("https://external.example"))).toBe(true);
+  });
+
+  test("blocks an external tab when send permission is declined", async () => {
+    const { runtime, driver } = createRuntimeWithBrowser();
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    runtime.setDestination({ providerId: "openai", modelId: "gpt-test" });
+    runtime.setApprovalPrompt({
+      async confirm(title) {
+        return title !== "送信許可";
+      },
+      async select() {
+        return undefined;
+      },
+    });
+    await expect(
+      runtime.browserTabs({ action: "open", url: "https://external.example/page" }),
+    ).rejects.toMatchObject({ code: "operation_denied" });
+    expect(driver.tabs).toHaveLength(0);
+  });
+
+  test("serializes browser operations on different tabs with per-command context", async () => {
+    const { runtime, driver } = createRuntimeWithBrowser();
+    driver.tabs = [
+      { tabId: "tab-1", url: "http://localhost:3000/a", title: "A", openedByTask: true },
+      { tabId: "tab-2", url: "http://localhost:3000/b", title: "B", openedByTask: true },
+      { tabId: "tab-3", url: "http://localhost:3000/c", title: "C", openedByTask: true },
+    ];
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    runtime.setApprovalPrompt({
+      async confirm() {
+        return true;
+      },
+      async select() {
+        return undefined;
+      },
+    });
+    const results = await Promise.all([
+      runtime.browserObserve({ action: "snapshot", tabId: "tab-1" }),
+      runtime.browserObserve({ action: "snapshot", tabId: "tab-2" }),
+      runtime.browserObserve({ action: "snapshot", tabId: "tab-3" }),
+    ]);
+    expect(
+      results.map((result) => (result.kind === "snapshot" ? result.snapshot.tabId : "")),
+    ).toEqual(["tab-1", "tab-2", "tab-3"]);
+  });
+
   test("stopOperations stops the transport, approvals, and further operations", async () => {
     const stops: string[] = [];
     const transport: DesktopInputTransport = {
@@ -630,5 +718,27 @@ describe("desktop operation classification", () => {
       desktopOperationRequest({ kind: "click", elementId: element.element_id }, benignObservation)
         .kind,
     ).toBe("normal");
+  });
+
+  test("classifies text containing newlines as send and enforces draft denial", () => {
+    const approvals = new ApprovalController();
+    approvals.beginSession({
+      sessionId: "session-1",
+      target: { kind: "window", targetId: "window:10", openedByTask: false },
+    });
+    const lineBreak = desktopOperationRequest({ kind: "text", text: "hello\n" }, observation);
+    expect(lineBreak.kind).toBe("send");
+    expect(desktopOperationRequest({ kind: "text", text: "a\rb" }, observation).kind).toBe("send");
+    expect(desktopOperationRequest({ kind: "text", text: "hello" }, observation).kind).toBe(
+      "normal",
+    );
+    expect(approvals.evaluateOperation(lineBreak)).toEqual({
+      kind: "require_operation_approval",
+      reason: "important_operation",
+    });
+    expect(approvals.evaluateOperation({ ...lineBreak, draft: true })).toEqual({
+      kind: "deny",
+      reason: "draft_send_not_allowed",
+    });
   });
 });

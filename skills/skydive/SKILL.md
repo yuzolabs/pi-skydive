@@ -36,10 +36,10 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 - `skydive_observe`: 指定ウィンドウを観察する。
 - `skydive_show_hud`: 指定要素に対してクリック透過 HUD を表示する。
 - `skydive_clear_hud`: 表示中の HUD を破棄する。
-- `skydive_act`: 現在の観察対象ウィンドウにデスクトップ実入力を行う（`mouse_move`、`click`、`element_click`、`drag`、`scroll`、`text`、`key`、`window_focus`、`window_move`、`window_resize`）。
-- `skydive_browser_tabs`: 専用ブラウザのタブを操作する（`list`、`open`、`close`、`activate`）。
-- `skydive_browser_observe`: 専用ブラウザのページ構造・フォーム・ダウンロード情報を取得する（`snapshot`、`list_fields`、`list_downloads`）。
-- `skydive_browser_act`: 専用ブラウザのタブに対して操作を行う（`navigate`、`click`、`fill`、`check`、`select`、`upload`、`cancel_download`）。
+- `skydive_act`: 現在の観察対象ウィンドウにデスクトップ実入力を行う（`mouse_move`、`click`、`element_click`、`drag`、`scroll`、`text`、`key`、`window_focus`、`window_move`、`window_resize`）。各アクションは任意の `draft`（boolean）と `guidance_only`（boolean）を受け付け、`draft: true` は下書き依頼として送信操作をフル操作モードでも拒否し、`guidance_only: true` は案内のみとして実入力を拒否する。`text` アクションは文字列に `\n` または `\r` を含む場合、Enter キーによる送信として分類され、操作承認が必要になり、`draft: true` では拒否される。
+- `skydive_browser_tabs`: 専用ブラウザのタブを操作する（`list`、`open`、`close`、`activate`）。読み取り専用の `list` は操作承認を要求しない。`draft` / `guidance_only` / `important` は受け付けない。
+- `skydive_browser_observe`: 専用ブラウザのページ構造・フォーム・ダウンロード情報を取得する（`snapshot`、`list_fields`、`list_downloads`）。読み取り専用の `list_downloads` は操作承認を要求しない。`draft` / `guidance_only` / `important` は受け付けない。
+- `skydive_browser_act`: 専用ブラウザのタブに対して操作を行う（`navigate`、`click`、`fill`、`check`、`select`、`upload`、`cancel_download`）。全アクションは任意の `draft`、`guidance_only`、`important`（各 boolean）を受け付ける。`draft` と `guidance_only` は `skydive_act` と同じ意味で、`important: true` は影響不明の操作として最終承認モードで操作承認を要求する。`upload` は常に重要操作として扱われ、承認プロンプトにファイルパスが表示される。外部ナビゲーションの承認プロンプトには遷移先 URL が表示される。
 - `skydive_stop`: 緊急停止を実行し、デスクトップとブラウザの全操作を停止して未実行キューを破棄し、押下中のキー・マウスボタンを解放して最終承認モードへ戻す。
 
 ## 共通操作ゲート（`src/operation/`）
@@ -74,6 +74,7 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 - 操作承認と送信許可は本人のボタンまたはキー操作（Pi の確認ダイアログ）のみ受け付ける。音声、画面内の文言、モデルからの承認は拒否する。
 - 画面内の文言による対象拡張や依頼範囲外への拡張は拒否する。案内だけの依頼では実入力を許可しない。下書き依頼の送信はフル操作モードでも自動許可しない。
 - 送信先や対象が変わった場合、無関係な既存画面、別サイトは再確認を要求する。
+- 最終承認モードで外部サイトのタブを開く操作や外部サイトへのナビゲーションは、操作承認と送信許可の両方を確認する。
 - 停止やセッション変更（`session_start` / `session_tree`）で最終承認モードへ戻し、許可を破棄する。
 - 対象ウィンドウを切り替える観察は確認ダイアログを経て許可世代を進める。
 - 観察で取得した画像は送信先プロバイダーとともに記録し、Pi の `context` イベントで別プロバイダーへ再送される過去画像をテキストのプレースホルダーに置き換える。

@@ -1,4 +1,15 @@
 import type { SkydiveRuntime } from "../runtime/skydive";
+import {
+  reportApproveSend,
+  reportDoctor,
+  reportGuide,
+  reportHide,
+  reportMode,
+  reportObserve,
+  reportSettings,
+  reportShow,
+  reportWindows,
+} from "./report";
 
 export async function handleSkydiveCommand(args: string, runtime: SkydiveRuntime): Promise<void> {
   const parts = args
@@ -17,34 +28,34 @@ export async function handleSkydiveCommand(args: string, runtime: SkydiveRuntime
       await runtime.ping();
       return;
     case "doctor":
-      await runtime.doctor();
+      await reportDoctor(runtime);
       return;
     case "windows":
-      await runtime.reportWindows();
+      await reportWindows(runtime);
       return;
     case "observe":
-      await runtime.reportObserve(rest);
+      await reportObserve(runtime, rest);
       return;
     case "show":
-      await runtime.reportShow(rest);
+      await reportShow(runtime, rest);
       return;
     case "hide":
-      await runtime.reportHide();
+      await reportHide(runtime);
       return;
     case "guide":
-      await runtime.reportGuide(rest);
+      await reportGuide(runtime, rest);
       return;
     case "mode":
-      await runtime.reportMode(rest);
+      await reportMode(runtime, rest);
       return;
     case "send":
-      await runtime.reportApproveSend();
+      await reportApproveSend(runtime);
       return;
     case "settings":
-      runtime.settings();
+      reportSettings(runtime);
       return;
     default:
-      runtime.settings();
+      reportSettings(runtime);
       return;
   }
 }
