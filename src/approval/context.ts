@@ -4,33 +4,38 @@ export const CROSS_PROVIDER_IMAGE_PLACEHOLDER =
 export function stripDisallowedImages<T extends object>(
   messages: readonly T[],
   shouldRemove: (imageData: string) => boolean,
-): boolean {
+): readonly T[] | undefined {
   let changed = false;
-  for (const message of messages) {
+  const nextMessages = messages.map((message) => {
     if (!("content" in message)) {
-      continue;
+      return message;
     }
     const content = message.content;
     if (!Array.isArray(content)) {
-      continue;
+      return message;
     }
-    for (let index = 0; index < content.length; index += 1) {
-      const block: unknown = content[index];
+    let messageChanged = false;
+    const nextContent = content.map((block: unknown) => {
       if (typeof block !== "object" || block === null) {
-        continue;
+        return block;
       }
       if (!("type" in block) || block.type !== "image") {
-        continue;
+        return block;
       }
       if (!("data" in block) || typeof block.data !== "string") {
-        continue;
+        return block;
       }
       if (!shouldRemove(block.data)) {
-        continue;
+        return block;
       }
-      content[index] = { type: "text", text: CROSS_PROVIDER_IMAGE_PLACEHOLDER };
-      changed = true;
+      messageChanged = true;
+      return { type: "text", text: CROSS_PROVIDER_IMAGE_PLACEHOLDER };
+    });
+    if (!messageChanged) {
+      return message;
     }
-  }
-  return changed;
+    changed = true;
+    return { ...message, content: nextContent };
+  });
+  return changed ? nextMessages : undefined;
 }

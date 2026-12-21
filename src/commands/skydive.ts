@@ -480,7 +480,7 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     messages: readonly T[],
   ): { readonly messages: readonly T[] } | undefined {
     const destination = this.destination;
-    const changed = stripDisallowedImages(messages, (data) => {
+    const filtered = stripDisallowedImages(messages, (data) => {
       const imageId = imageHash(data);
       if (destination === null) {
         return this.approvals.isTrackedImage(imageId);
@@ -494,7 +494,7 @@ export class SkydiveRuntime implements DesktopToolRuntime {
       }
       return true;
     });
-    return changed ? { messages } : undefined;
+    return filtered === undefined ? undefined : { messages: filtered };
   }
 
   async reportMode(args: readonly string[]): Promise<void> {
