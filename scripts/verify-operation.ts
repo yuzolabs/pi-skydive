@@ -1,3 +1,5 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ApprovalController } from "../src/approval/controller";
 import type { OperationRequest, SendDestination, TargetDescriptor } from "../src/approval/types";
 import { type BrowserDriver, BrowserSession } from "../src/browser/session";
@@ -14,7 +16,9 @@ import type {
   TabInfo,
 } from "../src/browser/types";
 import { DesktopInputBackend, type DesktopInputTransport } from "../src/desktop/input";
+import { desktopOperationRequest } from "../src/desktop/operation";
 import type { DesktopAction } from "../src/desktop/types";
+import type { ObservationData } from "../src/ipc/protocol";
 import { OperationGate } from "../src/operation/gate";
 import { StopController } from "../src/operation/stop";
 import type {
@@ -24,6 +28,7 @@ import type {
   OperationCommand,
   OperationResult,
 } from "../src/operation/types";
+import { SkydiveRuntime } from "../src/runtime/skydive";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) {
@@ -155,6 +160,32 @@ async function verifyFullModeAndDraft(): Promise<void> {
   assert(backend.calls.length === 1, "draft send must not reach the backend");
 }
 
+async function measureStopLatency(): Promise<number> {
+  const durations: number[] = [];
+  for (let index = 0; index < 20; index += 1) {
+    const { gate } = setupGate();
+    const backend = new RecordingBackend();
+    backend.handler = () => new Promise<BackendResult<string>>(() => {});
+    const pending = gate.submit(
+      {
+        operationId: `latency-${index}`,
+        request: operationRequest({ kind: "normal" }),
+        expectation: expectation(),
+        action: { kind: "window_focus" } as DesktopAction,
+      },
+      backend,
+    );
+    await new Promise((resolveDelay) => {
+      setTimeout(resolveDelay, 1);
+    });
+    const startedAt = performance.now();
+    gate.emergencyStop("emergency_stop");
+    await pending;
+    durations.push(performance.now() - startedAt);
+  }
+  return median(durations);
+}
+
 async function verifyStopControl(): Promise<void> {
   const { approvals, gate } = setupGate();
   const events: string[] = [];
@@ -175,17 +206,16 @@ async function verifyStopControl(): Promise<void> {
   await new Promise((resolveDelay) => {
     setTimeout(resolveDelay, 5);
   });
-  const durations: number[] = [];
-  for (let index = 0; index < 20; index += 1) {
-    const startedAt = performance.now();
-    gate.emergencyStop("emergency_stop");
-    durations.push(performance.now() - startedAt);
-  }
-  const stopMedian = median(durations);
-  assert(stopMedian < 100, `stop latency median ${stopMedian} ms exceeds 100 ms`);
+  const startedAt = performance.now();
+  gate.emergencyStop("emergency_stop");
+  const stopDuration = performance.now() - startedAt;
+  assert(stopDuration < 100, `stop call ${stopDuration} ms exceeds 100 ms`);
   const firstResult = await first;
   const secondResult = await second;
-  assert(firstResult.kind === "blocked" && firstResult.reason === "stopped", "in-flight stop");
+  assert(
+    firstResult.kind === "unknown" && firstResult.reason === "result_unknown",
+    "dispatched in-flight operation must report an unknown result",
+  );
   assert(secondResult.kind === "blocked" && secondResult.reason === "stopped", "queued discard");
   assert(events.length === 1 && events[0] === "emergency_stop:1", "stop handler notified once");
   assert(approvals.snapshot().stopped, "approval session stopped");
@@ -193,6 +223,9 @@ async function verifyStopControl(): Promise<void> {
   assert(afterStop.kind === "blocked" && afterStop.reason === "stopped", "post-stop input blocked");
   assert(inFlight.calls.length === 1, "in-flight backend called once");
   assert(queued.calls.length === 0, "no new input after stop");
+  const stopMedian = await measureStopLatency();
+  assert(stopMedian < 100, `stop latency median ${stopMedian} ms exceeds 100 ms`);
+  console.log(`stop latency median ${stopMedian.toFixed(2)} ms (20 fresh gates)`);
 }
 
 async function verifyDesktopStopTransport(): Promise<void> {
@@ -271,6 +304,7 @@ async function verifyBrowserStopDuringWait(): Promise<void> {
     driver,
     profileBaseDir: `${process.env.TEMP ?? process.env.TMP ?? "."}/skydive-verify-operation`,
     profileId: "verify",
+    inputEnabled: true,
     retry: { attempts: 3, delayMs: 60_000 },
   });
   const started = await session.start();
@@ -321,12 +355,241 @@ function verifySessionAndModelChange(): void {
   );
 }
 
+const classificationObservation: ObservationData = {
+  observation_id: "obs-1",
+  target_id: "window:10",
+  target_version: 1,
+  captured_at_ms: 1,
+  uia_source: "cua-driver",
+  window: {
+    target_id: "window:10",
+    hwnd: 10,
+    pid: 20,
+    title: "Test",
+    bounds: { x: 0, y: 0, width: 400, height: 300 },
+    logical_bounds: { x: 0, y: 0, width: 400, height: 300 },
+    dpi: 96,
+    scale_percent: 100,
+    visible: true,
+    minimized: false,
+  },
+  elements: [
+    {
+      element_id: "el-send",
+      role: "button",
+      name: "送信",
+      bounds: { x: 10, y: 10, width: 80, height: 30 },
+      enabled: true,
+      actionable: true,
+    },
+  ],
+};
+
+async function verifyDesktopClassificationApproval(): Promise<void> {
+  const { approvals, gate } = setupGate();
+  const backend = new RecordingBackend();
+  const request = desktopOperationRequest(
+    { kind: "click", elementId: "el-send" },
+    classificationObservation,
+  );
+  assert(request.kind === "send", "send button must be classified as send");
+  const blocked = await gate.submit(
+    {
+      operationId: "classify-1",
+      request,
+      expectation: expectation(),
+      action: { kind: "window_focus" } as DesktopAction,
+    },
+    backend,
+  );
+  assert(
+    blocked.kind === "blocked" && blocked.reason === "approval_required",
+    "final mode must require approval for a classified send",
+  );
+  assert(backend.calls.length === 0, "classified send must not run without approval");
+  const approval = approvals.approveOperation(request, "user_key");
+  assert(approval.kind === "granted", "classified send approval grant");
+  if (approval.kind !== "granted") {
+    return;
+  }
+  const allowed = await gate.submit(
+    {
+      operationId: "classify-2",
+      request,
+      expectation: expectation(),
+      action: { kind: "window_focus" } as DesktopAction,
+      grant: approval.grant,
+    },
+    backend,
+  );
+  assert(allowed.kind === "ok", "approved classified send must execute");
+  assert(backend.calls.length === 1, "approved classified send runs once");
+}
+
+class RuntimeBrowserDriver implements BrowserDriver {
+  readonly navigated: Array<{ tabId: string; url: string }> = [];
+  tabs: TabInfo[] = [];
+  async launch(_profile: BrowserProfile): Promise<void> {}
+  async close(): Promise<void> {}
+  async setNavigationGuard(_guard: (url: string) => boolean): Promise<void> {}
+  async listTabs(): Promise<TabInfo[]> {
+    return this.tabs;
+  }
+  async openTab(url: string, options: { readonly openedByTask: boolean }): Promise<TabInfo> {
+    const tab: TabInfo = {
+      tabId: `tab-${this.tabs.length + 1}`,
+      url,
+      title: "Opened",
+      openedByTask: options.openedByTask,
+    };
+    this.tabs.push(tab);
+    return tab;
+  }
+  async closeTab(tabId: string): Promise<void> {
+    this.tabs = this.tabs.filter((tab) => tab.tabId !== tabId);
+  }
+  async activateTab(_tabId: string): Promise<void> {}
+  async navigate(tabId: string, url: string): Promise<void> {
+    this.navigated.push({ tabId, url });
+    this.tabs = this.tabs.map((tab) => (tab.tabId === tabId ? { ...tab, url } : tab));
+  }
+  async snapshot(tabId: string): Promise<PageSnapshot> {
+    return {
+      tabId,
+      url: "http://localhost:3000/",
+      title: "Local",
+      sceneRevision: 1,
+      dom: { nodeId: "dom-0", tagName: "body", attributes: {}, children: [] },
+      accessibility: { nodeId: "a0", role: "WebArea", name: "Local", children: [] },
+    };
+  }
+  async listFields(_tabId: string): Promise<FormField[]> {
+    return [];
+  }
+  async fillField(_request: FormFillRequest): Promise<void> {}
+  async uploadFile(_request: FileUploadRequest): Promise<void> {}
+  async setChecked(_request: FormCheckRequest): Promise<void> {}
+  async selectOption(_request: FormSelectRequest): Promise<void> {}
+  async clickElement(_request: ElementClickRequest): Promise<void> {}
+  async listDownloads(): Promise<DownloadRecord[]> {
+    return [];
+  }
+  async cancelDownload(_downloadId: string): Promise<void> {}
+}
+
+function createRuntimeHarness() {
+  const driver = new RuntimeBrowserDriver();
+  const stops: string[] = [];
+  const transport: DesktopInputTransport = {
+    async execute() {},
+    async emergencyStop(reason) {
+      stops.push(reason);
+    },
+  };
+  let runtimeRef: SkydiveRuntime | null = null;
+  let factoryCalls = 0;
+  const runtime = new SkydiveRuntime(() => {}, {
+    desktopTransport: transport,
+    browserFactory: () => {
+      factoryCalls += 1;
+      const stop = (runtimeRef as unknown as { stopController: StopController }).stopController;
+      return new BrowserSession({
+        driver,
+        profileBaseDir: join(tmpdir(), "skydive-verify-operation"),
+        profileId: "verify",
+        inputEnabled: true,
+        stop,
+        authorizer: async () => ({ kind: "allow" }),
+      });
+    },
+  });
+  runtimeRef = runtime;
+  return { runtime, driver, stops, getFactoryCalls: () => factoryCalls };
+}
+
+async function verifyRuntimeIntegration(): Promise<void> {
+  const first = createRuntimeHarness();
+  await first.runtime.resetApprovalForSessionChange("pi-session-1");
+  assert(first.runtime.approvals.setMode("full", "user_key").kind === "granted", "full mode set");
+  const stopController = (first.runtime as unknown as { stopController: StopController })
+    .stopController;
+  stopController.stop("physical_takeover");
+  assert(first.runtime.approvals.currentMode === "final", "physical stop resets full mode");
+  assert(first.runtime.approvals.snapshot().stopped, "physical stop stops approvals");
+  assert(first.stops.includes("physical_takeover"), "physical stop reaches transport");
+  await first.runtime.resetApprovalForSessionChange("pi-session-2");
+  assert(
+    first.runtime.approvals.setMode("full", "user_key").kind === "granted",
+    "full mode set again",
+  );
+  stopController.stop("emergency_stop");
+  assert(first.runtime.approvals.snapshot().stopped, "stop propagation survives reset");
+  assert(first.stops.includes("emergency_stop"), "second stop reaches transport");
+
+  const second = createRuntimeHarness();
+  await second.runtime.resetApprovalForSessionChange("pi-session-1");
+  second.runtime.setApprovalPrompt({
+    async confirm() {
+      return true;
+    },
+    async select() {
+      return undefined;
+    },
+  });
+  await second.runtime.browserTabs({ action: "list" });
+  const factoryBefore = second.getFactoryCalls();
+  await second.runtime.stopOperations();
+  let rejected = false;
+  try {
+    await second.runtime.browserTabs({ action: "list" });
+  } catch (error) {
+    rejected = (error as { code?: string }).code === "stopped";
+  }
+  assert(rejected, "browser operations must be rejected after stop");
+  assert(second.getFactoryCalls() === factoryBefore, "browser session must not restart after stop");
+
+  const third = createRuntimeHarness();
+  third.driver.tabs = [
+    { tabId: "tab-1", url: "http://localhost:3000/", title: "Local", openedByTask: true },
+  ];
+  await third.runtime.resetApprovalForSessionChange("pi-session-1");
+  third.runtime.setDestination({ providerId: "openai", modelId: "gpt-test" });
+  const messages: string[] = [];
+  third.runtime.setApprovalPrompt({
+    async confirm(_title, message) {
+      messages.push(message);
+      return true;
+    },
+    async select() {
+      return undefined;
+    },
+  });
+  await third.runtime.browserAct({
+    action: "navigate",
+    tabId: "tab-1",
+    url: "https://external.example/form",
+  });
+  assert(
+    third.driver.navigated.some((entry) => entry.url === "https://external.example/form"),
+    "external navigation executed",
+  );
+  assert(
+    messages.some((message) => message.includes("https://external.example/form")),
+    "prompt shows destination URL",
+  );
+  console.log(
+    "runtime integration: stop propagation, browser stop refusal, external navigation prompt verified",
+  );
+}
+
 async function main(): Promise<number> {
   await verifyFinalModeApproval();
   await verifyFullModeAndDraft();
+  await verifyDesktopClassificationApproval();
   await verifyStopControl();
   await verifyDesktopStopTransport();
   await verifyBrowserStopDuringWait();
+  await verifyRuntimeIntegration();
   verifySessionAndModelChange();
   console.log("OK operation execution and stop control verified");
   return 0;

@@ -40,11 +40,15 @@ export async function promptOperationApproval(
   controller: ApprovalController,
   request: OperationRequest,
 ): Promise<OperationApprovalOutcome> {
-  const message = [
+  const lines = [
     `対象: ${describeTarget(request.target)}`,
     `操作: ${describeOperation(request.kind)}`,
-    "この操作を実行してよいか確認してください。",
-  ].join("\n");
+  ];
+  if (request.detail !== undefined && request.detail.length > 0) {
+    lines.push(`詳細: ${request.detail}`);
+  }
+  lines.push("この操作を実行してよいか確認してください。");
+  const message = lines.join("\n");
   const approved = await ui.confirm("操作の承認", message);
   if (!approved) {
     return { kind: "rejected", reason: "user_declined" };

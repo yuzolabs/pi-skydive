@@ -80,23 +80,6 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function awaitWithStop<T>(promise: Promise<T>, stop: StopController): Promise<T> {
-  void promise.catch(() => undefined);
-  let unsubscribe: () => void = () => {};
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        unsubscribe = stop.onStop(() => {
-          reject(new StopRequestedError());
-        });
-      }),
-    ]);
-  } finally {
-    unsubscribe();
-  }
-}
-
 function raceWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
   return new Promise((resolveRace) => {
     let settled = false;

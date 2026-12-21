@@ -1,21 +1,37 @@
 import { describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Value } from "typebox/value";
 import type { TargetDescriptor } from "../approval/types";
-import type { BrowserAuthorizationDecision, BrowserAuthorizationRequest } from "../browser/types";
+import { type BrowserDriver, BrowserSession } from "../browser/session";
+import type {
+  BrowserProfile,
+  DownloadRecord,
+  ElementClickRequest,
+  FileUploadRequest,
+  FormCheckRequest,
+  FormField,
+  FormFillRequest,
+  FormSelectRequest,
+  PageSnapshot,
+  TabInfo,
+} from "../browser/types";
 import type { DesktopInputTransport } from "../desktop/input";
+import { desktopOperationRequest } from "../desktop/operation";
 import type { DesktopAction } from "../desktop/types";
 import type { ObservationData } from "../ipc/protocol";
+import type { StopController } from "../operation/stop";
 import {
   type BrowserActInput,
   type BrowserObserveInput,
   type BrowserTabsInput,
-  createDesktopToolSpecs,
-  createOperationToolSpecs,
-  type DesktopToolRegistrar,
   type DesktopToolRuntime,
-  registerDesktopTools,
   SkydiveRuntime,
   type SkydiveToolRuntime,
-} from "./skydive";
+} from "../runtime/skydive";
+import { createDesktopToolSpecs } from "../tools/desktop";
+import { createOperationToolSpecs } from "../tools/operation";
+import { type DesktopToolRegistrar, registerDesktopTools } from "../tools/register";
 
 const windowInfo = {
   target_id: "window:10",
@@ -101,6 +117,90 @@ function createStubRuntime(): StubRuntime {
     },
   };
   return { runtime, calls };
+}
+
+class FakeBrowserDriver implements BrowserDriver {
+  readonly calls: string[] = [];
+  readonly navigated: Array<{ tabId: string; url: string }> = [];
+  tabs: TabInfo[] = [];
+
+  async launch(_profile: BrowserProfile): Promise<void> {}
+  async close(): Promise<void> {}
+  async setNavigationGuard(_guard: (url: string) => boolean): Promise<void> {}
+  async listTabs(): Promise<TabInfo[]> {
+    return this.tabs;
+  }
+  async openTab(url: string, options: { readonly openedByTask: boolean }): Promise<TabInfo> {
+    const tab: TabInfo = {
+      tabId: `tab-${this.tabs.length + 1}`,
+      url,
+      title: "Opened",
+      openedByTask: options.openedByTask,
+    };
+    this.tabs.push(tab);
+    return tab;
+  }
+  async closeTab(tabId: string): Promise<void> {
+    this.tabs = this.tabs.filter((tab) => tab.tabId !== tabId);
+  }
+  async activateTab(_tabId: string): Promise<void> {}
+  async navigate(tabId: string, url: string): Promise<void> {
+    this.calls.push(`navigate:${url}`);
+    this.navigated.push({ tabId, url });
+    this.tabs = this.tabs.map((tab) => (tab.tabId === tabId ? { ...tab, url } : tab));
+  }
+  async snapshot(tabId: string): Promise<PageSnapshot> {
+    return {
+      tabId,
+      url: "http://localhost:3000/",
+      title: "Local",
+      sceneRevision: 1,
+      dom: { nodeId: "dom-0", tagName: "body", attributes: {}, children: [] },
+      accessibility: { nodeId: "a11y-0", role: "WebArea", name: "Local", children: [] },
+    };
+  }
+  async listFields(_tabId: string): Promise<FormField[]> {
+    return [];
+  }
+  async fillField(_request: FormFillRequest): Promise<void> {}
+  async uploadFile(_request: FileUploadRequest): Promise<void> {}
+  async setChecked(_request: FormCheckRequest): Promise<void> {}
+  async selectOption(_request: FormSelectRequest): Promise<void> {}
+  async clickElement(_request: ElementClickRequest): Promise<void> {}
+  async listDownloads(): Promise<DownloadRecord[]> {
+    return [];
+  }
+  async cancelDownload(_downloadId: string): Promise<void> {}
+}
+
+function createRuntimeWithBrowser() {
+  const driver = new FakeBrowserDriver();
+  const stops: string[] = [];
+  const transport: DesktopInputTransport = {
+    async execute() {},
+    async emergencyStop(reason) {
+      stops.push(reason);
+    },
+  };
+  let runtimeRef: SkydiveRuntime | null = null;
+  let factoryCalls = 0;
+  const runtime = new SkydiveRuntime(() => {}, {
+    desktopTransport: transport,
+    browserFactory: () => {
+      factoryCalls += 1;
+      const stop = (runtimeRef as unknown as { stopController: StopController }).stopController;
+      return new BrowserSession({
+        driver,
+        profileBaseDir: join(tmpdir(), "skydive-test-browser"),
+        profileId: "test",
+        inputEnabled: true,
+        stop,
+        authorizer: async () => ({ kind: "allow" }),
+      });
+    },
+  });
+  runtimeRef = runtime;
+  return { runtime, driver, stops, getFactoryCalls: () => factoryCalls };
 }
 
 function requestTargetApproval(
@@ -307,8 +407,8 @@ describe("operation tool specs", () => {
       method: "act",
       args: [{ kind: "click", elementId: "el-1", count: 2 }],
     });
-    const missing = await specs.act.run({ action: "drag" });
-    expect(missing.isError).toBe(true);
+    expect(Value.Check(specs.act.parameters, { action: "drag" })).toBe(false);
+    expect(Value.Check(specs.act.parameters, { action: "text", text: "" })).toBe(false);
     expect(calls).toHaveLength(1);
   });
 
@@ -366,8 +466,9 @@ describe("operation tool specs", () => {
   test("rejects browser act requests with missing required params", async () => {
     const { runtime, calls } = createStubRuntime();
     const specs = createOperationToolSpecs(runtime);
-    const result = await specs.browserAct.run({ action: "click", tab_id: "tab-1" });
-    expect(result.isError).toBe(true);
+    expect(Value.Check(specs.browserAct.parameters, { action: "click", tab_id: "tab-1" })).toBe(
+      false,
+    );
     expect(calls).toHaveLength(0);
   });
 });
@@ -381,39 +482,39 @@ describe("SkydiveRuntime operation wiring", () => {
     });
   });
 
-  test("asks for operation approval before external browser navigation", async () => {
-    const runtime = new SkydiveRuntime();
+  test("asks for approval with the destination URL before external browser navigation", async () => {
+    const { runtime, driver } = createRuntimeWithBrowser();
+    driver.tabs = [
+      { tabId: "tab-1", url: "http://localhost:3000/", title: "Local", openedByTask: true },
+    ];
     await runtime.resetApprovalForSessionChange("pi-session-1");
-    const prompts: string[] = [];
+    runtime.setDestination({ providerId: "openai", modelId: "gpt-test" });
+    const messages: string[] = [];
     runtime.setApprovalPrompt({
-      async confirm(title) {
-        prompts.push(title);
+      async confirm(_title, message) {
+        messages.push(message);
         return true;
       },
       async select() {
         return undefined;
       },
     });
-    const authorize = (
-      runtime as unknown as {
-        authorizeBrowser(
-          request: BrowserAuthorizationRequest,
-        ): Promise<BrowserAuthorizationDecision>;
-      }
-    ).authorizeBrowser.bind(runtime);
-    const decision = await authorize({
+    await runtime.browserAct({
       action: "navigate",
-      tab: null,
-      url: "https://example.com/",
-      external: true,
-      important: true,
+      tabId: "tab-1",
+      url: "https://external.example/form",
     });
-    expect(decision).toEqual({ kind: "allow" });
-    expect(prompts).toEqual(["操作の承認"]);
+    expect(driver.navigated).toEqual([{ tabId: "tab-1", url: "https://external.example/form" }]);
+    expect(messages.some((message) => message.includes("https://external.example/form"))).toBe(
+      true,
+    );
   });
 
   test("declines external browser navigation when the user rejects it", async () => {
-    const runtime = new SkydiveRuntime();
+    const { runtime, driver } = createRuntimeWithBrowser();
+    driver.tabs = [
+      { tabId: "tab-1", url: "http://localhost:3000/", title: "Local", openedByTask: true },
+    ];
     await runtime.resetApprovalForSessionChange("pi-session-1");
     runtime.setApprovalPrompt({
       async confirm() {
@@ -423,21 +524,51 @@ describe("SkydiveRuntime operation wiring", () => {
         return undefined;
       },
     });
-    const authorize = (
-      runtime as unknown as {
-        authorizeBrowser(
-          request: BrowserAuthorizationRequest,
-        ): Promise<BrowserAuthorizationDecision>;
-      }
-    ).authorizeBrowser.bind(runtime);
-    const decision = await authorize({
-      action: "navigate",
-      tab: null,
-      url: "https://example.com/",
-      external: true,
-      important: true,
+    await expect(
+      runtime.browserAct({
+        action: "navigate",
+        tabId: "tab-1",
+        url: "https://external.example/",
+      }),
+    ).rejects.toMatchObject({ code: "target_mismatch" });
+    expect(driver.navigated).toHaveLength(0);
+  });
+
+  test("rejects browser operations after emergency stop until /skydive start", async () => {
+    const { runtime, getFactoryCalls } = createRuntimeWithBrowser();
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    runtime.setApprovalPrompt({
+      async confirm() {
+        return true;
+      },
+      async select() {
+        return undefined;
+      },
     });
-    expect(decision).toEqual({ kind: "blocked", reason: "user_declined" });
+    await runtime.browserTabs({ action: "list" });
+    const before = getFactoryCalls();
+    await runtime.stopOperations();
+    await expect(runtime.browserTabs({ action: "list" })).rejects.toMatchObject({
+      code: "stopped",
+    });
+    expect(getFactoryCalls()).toBe(before);
+  });
+
+  test("stop propagation survives session reset and start cycles", async () => {
+    const { runtime, stops } = createRuntimeWithBrowser();
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    expect(runtime.approvals.setMode("full", "user_key")).toEqual({ kind: "granted" });
+    const stopController = (runtime as unknown as { stopController: StopController })
+      .stopController;
+    stopController.stop("physical_takeover");
+    expect(runtime.approvals.currentMode).toBe("final");
+    expect(runtime.approvals.snapshot().stopped).toBe(true);
+    expect(stops).toContain("physical_takeover");
+    await runtime.resetApprovalForSessionChange("pi-session-2");
+    expect(runtime.approvals.setMode("full", "user_key")).toEqual({ kind: "granted" });
+    stopController.stop("emergency_stop");
+    expect(runtime.approvals.snapshot().stopped).toBe(true);
+    expect(stops).toContain("emergency_stop");
   });
 
   test("stopOperations stops the transport, approvals, and further operations", async () => {
@@ -454,5 +585,50 @@ describe("SkydiveRuntime operation wiring", () => {
     expect(stops).toContain("emergency_stop");
     expect(runtime.approvals.snapshot().stopped).toBe(true);
     await expect(runtime.listWindows()).rejects.toMatchObject({ code: "stopped" });
+  });
+});
+
+describe("desktop operation classification", () => {
+  test("classifies dangerous keys, element names, and coordinate clicks conservatively", () => {
+    expect(desktopOperationRequest({ kind: "key", keys: ["ENTER"] }, observation).kind).toBe(
+      "send",
+    );
+    expect(desktopOperationRequest({ kind: "key", keys: ["DELETE"] }, observation).kind).toBe(
+      "delete",
+    );
+    expect(desktopOperationRequest({ kind: "key", keys: ["CTRL", "S"] }, observation).kind).toBe(
+      "unknown",
+    );
+    expect(desktopOperationRequest({ kind: "click", x: 1, y: 2 }, observation).kind).toBe(
+      "unknown",
+    );
+    const element = observation.elements[0];
+    if (element === undefined) {
+      throw new Error("expected element");
+    }
+    const sendObservation: ObservationData = {
+      ...observation,
+      elements: [{ ...element, name: "送信", role: "button" }],
+    };
+    const unknownObservation: ObservationData = {
+      ...observation,
+      elements: [{ ...element, name: "その他", role: "button" }],
+    };
+    const benignObservation: ObservationData = {
+      ...observation,
+      elements: [{ ...element, name: "名前", role: "edit" }],
+    };
+    expect(
+      desktopOperationRequest({ kind: "click", elementId: element.element_id }, sendObservation)
+        .kind,
+    ).toBe("send");
+    expect(
+      desktopOperationRequest({ kind: "click", elementId: element.element_id }, unknownObservation)
+        .kind,
+    ).toBe("unknown");
+    expect(
+      desktopOperationRequest({ kind: "click", elementId: element.element_id }, benignObservation)
+        .kind,
+    ).toBe("normal");
   });
 });
