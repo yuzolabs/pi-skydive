@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { StopController, StopRequestedError, waitForStop, withRetry } from "./stop";
+import { awaitWithStop, StopController, StopRequestedError, waitForStop, withRetry } from "./stop";
 
 describe("stop controller", () => {
   test("notifies listeners once and makes waitForStop resolve early", async () => {
@@ -114,5 +114,92 @@ describe("stop controller", () => {
       ),
     ).rejects.toBeInstanceOf(StopRequestedError);
     expect(attempts).toBe(0);
+  });
+});
+
+describe("stop controller interruption", () => {
+  test("interrupt pauses operations without ending the session", () => {
+    const stop = new StopController();
+    const stops: string[] = [];
+    const interrupts: string[] = [];
+    const aborts: string[] = [];
+    stop.onStop((reason) => stops.push(reason));
+    stop.onInterrupt((reason) => interrupts.push(reason));
+    stop.onAbort((reason) => aborts.push(reason));
+    expect(stop.interrupt("speech_started")).toBe(1);
+    expect(stop.isInterrupted).toBe(true);
+    expect(stop.isStopped).toBe(false);
+    expect(stop.isAborted).toBe(true);
+    expect(stop.stopReason).toBe("speech_started");
+    expect(interrupts).toEqual(["speech_started"]);
+    expect(aborts).toEqual(["speech_started"]);
+    expect(stops).toEqual([]);
+  });
+
+  test("resume clears the interruption while keeping the interrupt generation", () => {
+    const stop = new StopController();
+    stop.interrupt("speech_started");
+    stop.resume();
+    expect(stop.isInterrupted).toBe(false);
+    expect(stop.isAborted).toBe(false);
+    expect(stop.stopReason).toBeNull();
+    expect(stop.interruptGeneration).toBe(1);
+    expect(stop.interrupt("speech_started")).toBe(2);
+  });
+
+  test("invokes late interrupt listeners immediately and keeps them across resume", () => {
+    const stop = new StopController();
+    stop.interrupt("speech_started");
+    const received: number[] = [];
+    stop.onInterrupt((_reason, generation) => received.push(generation));
+    expect(received).toEqual([1]);
+    stop.resume();
+    stop.interrupt("speech_started");
+    expect(received).toEqual([1, 2]);
+  });
+
+  test("stop after an interruption turns it into a terminal stop", () => {
+    const stop = new StopController();
+    const stops: string[] = [];
+    stop.onStop((reason) => stops.push(reason));
+    stop.interrupt("speech_started");
+    stop.stop("emergency_stop");
+    expect(stop.isStopped).toBe(true);
+    expect(stop.isInterrupted).toBe(false);
+    expect(stops).toEqual(["emergency_stop"]);
+    expect(stop.interrupt("speech_started")).toBe(2);
+  });
+
+  test("terminal waits ignore interruption and abort only on stop", async () => {
+    const stop = new StopController();
+    let finish: (value: string) => void = () => {};
+    const pending = awaitWithStop(
+      new Promise<string>((resolve) => {
+        finish = resolve;
+      }),
+      stop,
+      "terminal",
+    );
+    stop.interrupt("speech_started");
+    finish("completed");
+    await expect(pending).resolves.toBe("completed");
+  });
+
+  test("aborts pending operations and retries on interruption", async () => {
+    const stop = new StopController();
+    let attempts = 0;
+    const pending = withRetry(
+      async () => {
+        attempts += 1;
+        throw new Error("always fails");
+      },
+      stop,
+      { attempts: 5, delayMs: 60_000 },
+    );
+    setTimeout(() => {
+      stop.interrupt("speech_started");
+    }, 10);
+    await expect(pending).rejects.toBeInstanceOf(StopRequestedError);
+    expect(attempts).toBe(1);
   });
 });

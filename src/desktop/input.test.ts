@@ -31,6 +31,12 @@ class FakeTransport implements DesktopInputTransport {
   async emergencyStop(reason: string): Promise<void> {
     this.stops.push(reason);
   }
+
+  async interrupt(): Promise<number | undefined> {
+    return undefined;
+  }
+
+  async resume(): Promise<void> {}
 }
 
 function context(overrides: Partial<ExecutionContext> = {}): ExecutionContext {

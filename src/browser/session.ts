@@ -392,9 +392,10 @@ export class BrowserSession {
     }
     try {
       const snapshot = await withRetry(
-        () => awaitWithStop(this.options.driver.snapshot(tabId), this.stopController),
+        () => awaitWithStop(this.options.driver.snapshot(tabId), this.stopController, "terminal"),
         this.stopController,
         this.retryOptions,
+        "terminal",
       );
       return { kind: "ok", value: snapshot };
     } catch (error) {
@@ -418,7 +419,11 @@ export class BrowserSession {
     try {
       return {
         kind: "ok",
-        value: await awaitWithStop(this.options.driver.listFields(tabId), this.stopController),
+        value: await awaitWithStop(
+          this.options.driver.listFields(tabId),
+          this.stopController,
+          "terminal",
+        ),
       };
     } catch (error) {
       return this.retryBlocked(error);

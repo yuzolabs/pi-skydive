@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -14,7 +16,7 @@ use crate::uia::observation::{self, ObservationStore};
 
 pub mod json;
 
-pub const PROTOCOL_VERSION: i64 = 1;
+pub const PROTOCOL_VERSION: i64 = 2;
 pub const NATIVE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +46,8 @@ pub struct NativeSession {
     targets: HashMap<String, TargetHistory>,
     seen_commands: HashSet<String>,
     stopped: bool,
+    paused: bool,
+    interrupt_counter: Arc<AtomicU64>,
     observations: ObservationStore,
     hud: HudService,
 }
@@ -64,6 +68,8 @@ impl NativeSession {
             targets: HashMap::new(),
             seen_commands: HashSet::new(),
             stopped: false,
+            paused: false,
+            interrupt_counter: Arc::new(AtomicU64::new(0)),
             observations: ObservationStore::new(),
             hud: HudService::new(),
         }
@@ -232,6 +238,8 @@ impl NativeSession {
                 | "clear_hud"
                 | "desktop_act"
                 | "emergency_stop"
+                | "interrupt"
+                | "resume"
                 | "shutdown"
         ) {
             return vec![self.error_response(
@@ -257,6 +265,39 @@ impl NativeSession {
                 line: self.ok_response(&command_id).line,
                 exit_after: true,
             }];
+        }
+        if kind == "interrupt" {
+            match string_param(&params, "reason") {
+                None | Some("speech_started") => {}
+                Some(other) => {
+                    return vec![self.error_response(
+                        &command_id,
+                        "invalid_message",
+                        &format!("unsupported interrupt reason: {other}"),
+                    )];
+                }
+            }
+            self.seen_commands.insert(command_id.clone());
+            if !self.stopped {
+                self.interrupt_generation += 1;
+                self.paused = true;
+                self.interrupt_counter.fetch_add(1, Ordering::SeqCst);
+                let _ = self.hud.clear();
+                input::release_pressed();
+            }
+            let data = JsonValue::Object(JsonObject::from([(
+                "interrupt_generation".to_string(),
+                JsonValue::Integer(self.interrupt_generation),
+            )]));
+            return vec![self.ok_response_with_data(&command_id, data)];
+        }
+        if kind == "resume" {
+            self.seen_commands.insert(command_id.clone());
+            if self.stopped {
+                return vec![self.error_response(&command_id, "stopped", "session is stopped")];
+            }
+            self.paused = false;
+            return vec![self.ok_response(&command_id)];
         }
         if kind == "emergency_stop" {
             let reason = match string_param(&params, "reason") {
@@ -451,6 +492,7 @@ impl NativeSession {
                         if let Some(transition) = target_transition {
                             self.commit_target(transition, permission_generation);
                         }
+                        self.paused = false;
                         let replaced = self.observations.current(target_id).is_some();
                         let _ = self.observations.insert(result.clone());
                         if replaced
@@ -534,6 +576,13 @@ impl NativeSession {
                 Err(message) => vec![self.error_response(&command_id, "hud_failed", &message)],
             },
             "desktop_act" => {
+                if self.paused {
+                    return vec![self.error_response(
+                        &command_id,
+                        "paused",
+                        "operations are paused after an interruption",
+                    )];
+                }
                 let Some(current) = self.observations.by_id(observation_id).cloned() else {
                     return vec![self.error_response(
                         &command_id,
@@ -575,7 +624,16 @@ impl NativeSession {
                         return vec![self.error_response(&command_id, "invalid_message", &message)];
                     }
                 };
-                match input::execute_action(&action, Some(&current), hwnd, current.window.bounds) {
+                let start_counter = self.interrupt_counter.load(Ordering::SeqCst);
+                let counter = Arc::clone(&self.interrupt_counter);
+                let should_stop = move || counter.load(Ordering::SeqCst) != start_counter;
+                match input::execute_action(
+                    &action,
+                    Some(&current),
+                    hwnd,
+                    current.window.bounds,
+                    &should_stop,
+                ) {
                     Ok(()) => {
                         if let Some(transition) = target_transition {
                             self.commit_target(transition, permission_generation);
@@ -601,6 +659,7 @@ impl NativeSession {
         input::disable_monitor();
         self.interrupt_generation += 1;
         self.stopped = true;
+        self.paused = false;
         let session_id = self.session_id.clone().unwrap_or_default();
         Outgoing {
             line: object_to_json(&[
@@ -718,17 +777,22 @@ fn integer_field(object: &JsonObject, key: &str) -> Option<i64> {
 
 pub fn run_stdio() -> std::io::Result<()> {
     let (sender, receiver) = mpsc::channel::<String>();
+    let mut session = NativeSession::new();
+    let reader_counter = Arc::clone(&session.interrupt_counter);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let reader = stdin.lock();
         for line in reader.lines() {
             match line {
                 Ok(line) => {
-                    let emergency_stop = parse_object(&line).ok().is_some_and(|object| {
-                        string_field(&object, "kind") == Some("emergency_stop")
-                    });
-                    if emergency_stop {
+                    let kind = parse_object(&line)
+                        .ok()
+                        .and_then(|object| string_field(&object, "kind").map(str::to_string));
+                    if kind.as_deref() == Some("emergency_stop") {
                         input::request_emergency_stop();
+                    }
+                    if kind.as_deref() == Some("interrupt") {
+                        reader_counter.fetch_add(1, Ordering::SeqCst);
                     }
                     if sender.send(line).is_err() {
                         break;
@@ -739,7 +803,6 @@ pub fn run_stdio() -> std::io::Result<()> {
         }
     });
     let mut stdout = std::io::stdout();
-    let mut session = NativeSession::new();
     loop {
         let trimmed = match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(line) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
@@ -779,7 +842,7 @@ mod tests {
     }
 
     fn hello() -> String {
-        r#"{"type":"hello","protocol_version":1,"extension_version":"0.1.0","session_id":"s1"}"#
+        r#"{"type":"hello","protocol_version":2,"extension_version":"0.1.0","session_id":"s1"}"#
             .to_string()
     }
 
@@ -820,6 +883,40 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_pauses_without_stopping_and_resume_clears_pause() {
+        let mut session = NativeSession::new();
+        let _ = session.handle_line(&hello());
+        let interrupt = command("c1", "s1", 0, 0, "obs-1", "interrupt");
+        let responses = session.handle_line(&interrupt);
+        assert_eq!(responses.len(), 1);
+        let object = parse_line(&responses[0].line);
+        assert_eq!(string_field(&object, "status"), Some("ok"));
+        let data = match object.get("data") {
+            Some(JsonValue::Object(map)) => map,
+            other => panic!("interrupt response data missing: {other:?}"),
+        };
+        assert_eq!(integer_field(data, "interrupt_generation"), Some(1));
+        assert!(session.paused);
+        assert!(!session.stopped);
+
+        let blocked = session.handle_line(&command("c2", "s1", 1, 1, "obs-1", "desktop_act"));
+        let blocked_object = parse_line(&blocked[0].line);
+        assert_eq!(string_field(&blocked_object, "error_code"), Some("paused"));
+
+        let resumed = session.handle_line(&command("c3", "s1", 1, 1, "obs-1", "resume"));
+        assert_eq!(
+            string_field(&parse_line(&resumed[0].line), "status"),
+            Some("ok")
+        );
+        assert!(!session.paused);
+        let after = session.handle_line(&command("c4", "s1", 1, 1, "obs-1", "desktop_act"));
+        assert_ne!(
+            string_field(&parse_line(&after[0].line), "error_code"),
+            Some("paused")
+        );
+    }
+
+    #[test]
     fn handshake_reports_both_protocol_versions() {
         let mut session = NativeSession::new();
         let responses = session.handle_line(&hello());
@@ -832,7 +929,7 @@ mod tests {
         );
         assert_eq!(
             integer_field(&object, "extension_protocol_version"),
-            Some(1)
+            Some(2)
         );
     }
 
