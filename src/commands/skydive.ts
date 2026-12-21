@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { type Static, type TSchema, Type } from "typebox";
+import type { ListWindowsData, ObservationData, UiElement } from "../ipc/protocol";
 import { IpcError, IpcSession } from "../ipc/session";
 import {
   type NativeProcess,
-  resolveNativeBinary,
+  resolveNativeBinaryInfo,
   spawnNativeProcess,
   terminateProcess,
 } from "../runtime/native-process";
@@ -25,12 +28,91 @@ export interface SkydiveNotification {
 
 export type Notify = (notification: SkydiveNotification) => void;
 
-export class SkydiveRuntime {
+export interface ObserveOptions {
+  query?: string;
+  includeImage?: boolean;
+}
+
+export interface ShowHudOptions {
+  elementId?: string;
+  selector?: string;
+  label?: string;
+}
+
+export interface DesktopToolRuntime {
+  listWindows(): Promise<ListWindowsData>;
+  observeWindow(hwnd: number, options?: ObserveOptions): Promise<ObservationData>;
+  showHud(options: ShowHudOptions): Promise<void>;
+  clearHud(): Promise<void>;
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof IpcError) {
+    return `${error.code}: ${error.message}`;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
+function parseTargetHwnd(targetId: string): number | undefined {
+  if (!targetId.startsWith("window:")) {
+    return undefined;
+  }
+  const hwnd = Number.parseInt(targetId.slice("window:".length), 10);
+  return Number.isSafeInteger(hwnd) && hwnd > 0 ? hwnd : undefined;
+}
+
+function formatWindowLine(window: ListWindowsData["windows"][number]): string {
+  return `${window.target_id} pid=${window.pid} "${window.title}" ${window.bounds.width}x${window.bounds.height}@${window.bounds.x},${window.bounds.y} scale=${window.scale_percent}%`;
+}
+
+function formatElementLine(element: UiElement): string {
+  const flags = [element.actionable ? "actionable" : "static"];
+  if (!element.enabled) {
+    flags.push("disabled");
+  }
+  const value =
+    element.value === undefined || element.value.length === 0 ? "" : ` value="${element.value}"`;
+  return `${element.element_id} [${element.role}] "${element.name}"${value} ${element.bounds.width}x${element.bounds.height}@${element.bounds.x},${element.bounds.y} ${flags.join(" ")}`;
+}
+
+function formatWindows(data: ListWindowsData): string {
+  if (data.windows.length === 0) {
+    return "No visible top-level windows were found.";
+  }
+  return data.windows.map(formatWindowLine).join("\n");
+}
+
+function formatObservation(observation: ObservationData): string {
+  const header = `Window "${observation.window.title}" (${observation.target_id}) observation_id=${observation.observation_id} uia_source=${observation.uia_source} elements=${observation.elements.length}`;
+  if (observation.elements.length === 0) {
+    return `${header}\nNo UI elements were observed.`;
+  }
+  return `${header}\n${observation.elements.map(formatElementLine).join("\n")}`;
+}
+
+function toolFailure(tool: string, error: unknown): ToolTextResult {
+  const message = errorMessage(error);
+  return {
+    content: [{ type: "text", text: `${tool} failed: ${message}` }],
+    details: { ok: false, tool, error: message },
+    isError: true,
+  };
+}
+
+interface ToolTextResult {
+  content: Array<{ type: "text"; text: string }>;
+  details: Record<string, unknown>;
+  isError?: boolean;
+}
+
+export class SkydiveRuntime implements DesktopToolRuntime {
   private session: IpcSession | null = null;
   private nativeProcess: NativeProcess | null = null;
   private nativeVersion: string | null = null;
   private sessionId: string | null = null;
   private stopping: Promise<void> | null = null;
+  private readonly targetVersions = new Map<string, number>();
+  private lastObservation: ObservationData | null = null;
 
   constructor(private notify: Notify = () => {}) {}
 
@@ -58,6 +140,8 @@ export class SkydiveRuntime {
       sessionId: this.sessionId,
       extensionVersion: EXTENSION_VERSION,
       onStop: () => {
+        this.lastObservation = null;
+        this.targetVersions.clear();
         void this.releaseNativeProcess();
       },
     });
@@ -70,7 +154,7 @@ export class SkydiveRuntime {
         level: "info",
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorMessage(error);
       this.notify({ message: `Skydive failed to start: ${message}`, level: "error" });
       await this.stop();
     }
@@ -100,22 +184,96 @@ export class SkydiveRuntime {
       await session.sendCommand({ commandId: randomUUID(), kind: "ping" });
       return true;
     } catch (error) {
-      const message = error instanceof IpcError ? `${error.code}: ${error.message}` : String(error);
-      this.notify({ message: `Skydive ping failed: ${message}`, level: "error" });
+      this.notify({ message: `Skydive ping failed: ${errorMessage(error)}`, level: "error" });
       return false;
     }
   }
 
+  async listWindows(): Promise<ListWindowsData> {
+    const session = await this.ensureSession();
+    const result = await session.sendCommand({ commandId: randomUUID(), kind: "list_windows" });
+    if (result.kind !== "list_windows") {
+      throw new IpcError("invalid_response", "native returned an unexpected list_windows response");
+    }
+    return result.data;
+  }
+
+  async observeWindow(hwnd: number, options: ObserveOptions = {}): Promise<ObservationData> {
+    const session = await this.ensureSession();
+    const targetId = `window:${hwnd}`;
+    const previousVersion = this.targetVersions.get(targetId) ?? 0;
+    const targetVersion = previousVersion + 1;
+    const observationId = randomUUID();
+    if (session.currentTarget.targetId !== targetId) {
+      session.advancePermissionGeneration();
+    }
+    session.updateTarget({ targetId, targetVersion, observationId });
+    this.lastObservation = null;
+    const params: Record<string, unknown> = { include_image: options.includeImage ?? false };
+    if (options.query !== undefined && options.query.trim().length > 0) {
+      params.query = options.query;
+    }
+    const result = await session.sendCommand({ commandId: randomUUID(), kind: "observe", params });
+    if (result.kind !== "observe") {
+      throw new IpcError("invalid_response", "native returned an unexpected observe response");
+    }
+    this.targetVersions.set(targetId, targetVersion);
+    this.lastObservation = result.data;
+    return result.data;
+  }
+
+  async showHud(options: ShowHudOptions): Promise<void> {
+    const session = await this.ensureSession();
+    const observation = this.lastObservation;
+    if (observation === null) {
+      throw new IpcError("stale_observation", "no current observation; observe a window first");
+    }
+    const target = session.currentTarget;
+    if (
+      target.targetId !== observation.target_id ||
+      target.observationId !== observation.observation_id
+    ) {
+      throw new IpcError(
+        "stale_observation",
+        "the current observation is no longer the session target",
+      );
+    }
+    if (options.elementId === undefined && options.selector === undefined) {
+      throw new IpcError("invalid_message", "elementId or selector is required");
+    }
+    const params: Record<string, unknown> = {};
+    if (options.elementId !== undefined) {
+      params.element_id = options.elementId;
+    }
+    if (options.selector !== undefined) {
+      params.selector = options.selector;
+    }
+    if (options.label !== undefined) {
+      params.label = options.label;
+    }
+    await session.sendCommand({ commandId: randomUUID(), kind: "show_hud", params });
+  }
+
+  async clearHud(): Promise<void> {
+    const session = this.session;
+    if (session === null || session.state !== "ready") {
+      return;
+    }
+    await session.sendCommand({ commandId: randomUUID(), kind: "clear_hud" });
+  }
+
   async doctor(): Promise<SkydiveStatus> {
     const status = this.status();
-    const binary = resolveNativeBinary();
+    const binary = resolveNativeBinaryInfo();
     this.notify({
       message: [
         `Skydive doctor`,
         `state=${status.state}`,
         `session=${status.sessionId ?? "none"}`,
         `native=${status.nativeVersion ?? "not connected"}`,
-        `binary=${binary}`,
+        `binary=${binary.path}`,
+        `binary_source=${binary.source}`,
+        `binary_verified=${binary.verified}`,
         `interrupt_generation=${status.interruptGeneration}`,
         `last_stop=${status.lastStop ?? "none"}`,
         `protocol_errors=${status.protocolErrors.length}`,
@@ -132,6 +290,123 @@ export class SkydiveRuntime {
     });
   }
 
+  async reportWindows(): Promise<void> {
+    try {
+      const data = await this.listWindows();
+      this.notify({
+        message: `Skydive windows (${data.windows.length}):\n${formatWindows(data)}`,
+        level: "info",
+      });
+    } catch (error) {
+      this.notify({ message: `Skydive windows failed: ${errorMessage(error)}`, level: "error" });
+    }
+  }
+
+  async reportObserve(args: readonly string[]): Promise<void> {
+    const hwnd = Number.parseInt(args[0] ?? "", 10);
+    if (!Number.isSafeInteger(hwnd) || hwnd <= 0) {
+      this.notify({
+        message: "usage: /skydive observe <hwnd> [query] [--image]",
+        level: "warning",
+      });
+      return;
+    }
+    const includeImage = args.includes("--image");
+    const query = args
+      .slice(1)
+      .filter((token) => token !== "--image")
+      .join(" ")
+      .trim();
+    try {
+      const observation = await this.observeWindow(
+        hwnd,
+        query.length > 0 ? { query, includeImage } : { includeImage },
+      );
+      const image = observation.image;
+      const imageLine =
+        image === undefined
+          ? " image=none"
+          : ` image=${image.width}x${image.height} ${image.format} bytes=${image.byte_length}`;
+      this.notify({
+        message: `Skydive observe:\n${formatObservation(observation)}\n${imageLine}`,
+        level: "info",
+      });
+    } catch (error) {
+      this.notify({ message: `Skydive observe failed: ${errorMessage(error)}`, level: "error" });
+    }
+  }
+
+  async reportShow(args: readonly string[]): Promise<void> {
+    const selector = args[0];
+    if (selector === undefined || selector.length === 0) {
+      this.notify({
+        message: "usage: /skydive show <element_id|selector> [label]",
+        level: "warning",
+      });
+      return;
+    }
+    const label = args.slice(1).join(" ").trim();
+    try {
+      const options: ShowHudOptions = { selector };
+      if (label.length > 0) {
+        options.label = label;
+      }
+      await this.showHud(options);
+      this.notify({ message: `Skydive HUD shown for ${selector}`, level: "info" });
+    } catch (error) {
+      this.notify({ message: `Skydive show failed: ${errorMessage(error)}`, level: "error" });
+    }
+  }
+
+  async reportHide(): Promise<void> {
+    try {
+      await this.clearHud();
+      this.notify({ message: "Skydive HUD cleared", level: "info" });
+    } catch (error) {
+      this.notify({ message: `Skydive hide failed: ${errorMessage(error)}`, level: "error" });
+    }
+  }
+
+  async reportGuide(args: readonly string[]): Promise<void> {
+    const hwnd = Number.parseInt(args[0] ?? "", 10);
+    const query = args.slice(1).join(" ").trim();
+    if (!Number.isSafeInteger(hwnd) || hwnd <= 0 || query.length === 0) {
+      this.notify({ message: "usage: /skydive guide <hwnd> <query>", level: "warning" });
+      return;
+    }
+    try {
+      const observation = await this.observeWindow(hwnd, { query });
+      const element = observation.elements[0];
+      if (element === undefined) {
+        this.notify({
+          message: `Skydive guide found no element matching "${query}" in "${observation.window.title}"`,
+          level: "warning",
+        });
+        return;
+      }
+      await this.showHud({ elementId: element.element_id });
+      this.notify({
+        message: `Skydive guide: ${formatElementLine(element)}`,
+        level: "info",
+      });
+    } catch (error) {
+      this.notify({ message: `Skydive guide failed: ${errorMessage(error)}`, level: "error" });
+    }
+  }
+
+  private async ensureSession(): Promise<IpcSession> {
+    const current = this.session;
+    if (current !== null && current.state === "ready") {
+      return current;
+    }
+    await this.start();
+    const session = this.session;
+    if (session === null || session.state !== "ready") {
+      throw new IpcError("not_ready", "Skydive native helper is not running");
+    }
+    return session;
+  }
+
   private async performStop(): Promise<void> {
     const session = this.session;
     if (session !== null && session.state === "ready") {
@@ -143,6 +418,8 @@ export class SkydiveRuntime {
     }
     session?.stop("extension_stop");
     this.session = null;
+    this.lastObservation = null;
+    this.targetVersions.clear();
     await this.releaseNativeProcess();
   }
 
@@ -157,10 +434,11 @@ export class SkydiveRuntime {
 }
 
 export async function handleSkydiveCommand(args: string, runtime: SkydiveRuntime): Promise<void> {
-  const [subcommand] = args
+  const parts = args
     .trim()
     .split(/\s+/)
     .filter((part) => part.length > 0);
+  const [subcommand, ...rest] = parts;
   switch (subcommand) {
     case "start":
       await runtime.start();
@@ -174,6 +452,21 @@ export async function handleSkydiveCommand(args: string, runtime: SkydiveRuntime
     case "doctor":
       await runtime.doctor();
       return;
+    case "windows":
+      await runtime.reportWindows();
+      return;
+    case "observe":
+      await runtime.reportObserve(rest);
+      return;
+    case "show":
+      await runtime.reportShow(rest);
+      return;
+    case "hide":
+      await runtime.reportHide();
+      return;
+    case "guide":
+      await runtime.reportGuide(rest);
+      return;
     case "settings":
       runtime.settings();
       return;
@@ -181,4 +474,178 @@ export async function handleSkydiveCommand(args: string, runtime: SkydiveRuntime
       runtime.settings();
       return;
   }
+}
+
+interface DesktopToolSpec<TParams extends TSchema> {
+  name: string;
+  label: string;
+  description: string;
+  promptSnippet: string;
+  parameters: TParams;
+  run(params: Static<TParams>): Promise<ToolTextResult>;
+}
+
+export interface DesktopToolRegistrar {
+  registerTool<TParams extends TSchema = TSchema, TDetails = unknown, TState = unknown>(
+    tool: ToolDefinition<TParams, TDetails, TState>,
+  ): void;
+}
+
+const WindowsParams = Type.Object({});
+const ObserveParams = Type.Object({
+  hwnd: Type.Optional(Type.Integer({ minimum: 1 })),
+  target_id: Type.Optional(Type.String({ minLength: 1 })),
+  query: Type.Optional(Type.String()),
+});
+const ShowHudParams = Type.Object({
+  element_id: Type.Optional(Type.String({ minLength: 1 })),
+  selector: Type.Optional(Type.String({ minLength: 1 })),
+  label: Type.Optional(Type.String()),
+});
+const ClearHudParams = Type.Object({});
+
+export function createDesktopToolSpecs(runtime: DesktopToolRuntime) {
+  const windows: DesktopToolSpec<typeof WindowsParams> = {
+    name: "skydive_windows",
+    label: "Skydive windows",
+    description:
+      "List the visible top-level windows on this Windows desktop with target_id, hwnd, pid, title, and bounds. Use a window's target_id or hwnd with skydive_observe.",
+    promptSnippet: "skydive_windows: list visible desktop windows for local UI guidance",
+    parameters: WindowsParams,
+    async run() {
+      try {
+        const data = await runtime.listWindows();
+        return {
+          content: [{ type: "text", text: formatWindows(data) }],
+          details: { ok: true, windows: data.windows, displays: data.displays },
+        };
+      } catch (error) {
+        return toolFailure("skydive_windows", error);
+      }
+    },
+  };
+
+  const observe: DesktopToolSpec<typeof ObserveParams> = {
+    name: "skydive_observe",
+    label: "Skydive observe",
+    description:
+      "Observe one Windows window and list its UI Automation elements (element_id, role, name, value, bounds, actionable). Returns no screenshot and performs no input.",
+    promptSnippet: "skydive_observe: read a window's UI Automation elements to guide the user",
+    parameters: ObserveParams,
+    async run(params) {
+      const hwnd =
+        params.hwnd ??
+        (params.target_id === undefined ? undefined : parseTargetHwnd(params.target_id));
+      if (hwnd === undefined) {
+        return toolFailure(
+          "skydive_observe",
+          new Error("provide hwnd or a window target_id from skydive_windows"),
+        );
+      }
+      try {
+        const observation = await runtime.observeWindow(
+          hwnd,
+          params.query === undefined
+            ? { includeImage: false }
+            : { query: params.query, includeImage: false },
+        );
+        return {
+          content: [{ type: "text", text: formatObservation(observation) }],
+          details: {
+            ok: true,
+            observation_id: observation.observation_id,
+            target_id: observation.target_id,
+            target_version: observation.target_version,
+            uia_source: observation.uia_source,
+            window: observation.window,
+            elements: observation.elements,
+          },
+        };
+      } catch (error) {
+        return toolFailure("skydive_observe", error);
+      }
+    },
+  };
+
+  const showHud: DesktopToolSpec<typeof ShowHudParams> = {
+    name: "skydive_show_hud",
+    label: "Skydive show HUD",
+    description:
+      "Draw the non-interactive Skydive HUD (box, arrow, and label) on an element from the current observation. Performs no click or keyboard input.",
+    promptSnippet: "skydive_show_hud: point at an observed element with an arrow, box, and label",
+    parameters: ShowHudParams,
+    async run(params) {
+      if (params.element_id === undefined && params.selector === undefined) {
+        return toolFailure(
+          "skydive_show_hud",
+          new Error("provide element_id or selector from skydive_observe"),
+        );
+      }
+      try {
+        const options: ShowHudOptions = {};
+        if (params.element_id !== undefined) {
+          options.elementId = params.element_id;
+        }
+        if (params.selector !== undefined) {
+          options.selector = params.selector;
+        }
+        if (params.label !== undefined) {
+          options.label = params.label;
+        }
+        await runtime.showHud(options);
+        return {
+          content: [{ type: "text", text: "Skydive HUD is shown on the target element." }],
+          details: { ok: true, shown: true },
+        };
+      } catch (error) {
+        return toolFailure("skydive_show_hud", error);
+      }
+    },
+  };
+
+  const clearHud: DesktopToolSpec<typeof ClearHudParams> = {
+    name: "skydive_clear_hud",
+    label: "Skydive clear HUD",
+    description: "Remove the Skydive HUD from the desktop.",
+    promptSnippet: "skydive_clear_hud: remove the Skydive HUD",
+    parameters: ClearHudParams,
+    async run() {
+      try {
+        await runtime.clearHud();
+        return {
+          content: [{ type: "text", text: "Skydive HUD cleared." }],
+          details: { ok: true, cleared: true },
+        };
+      } catch (error) {
+        return toolFailure("skydive_clear_hud", error);
+      }
+    },
+  };
+
+  return { windows, observe, showHud, clearHud };
+}
+
+function registerToolSpec<TParams extends TSchema>(
+  pi: DesktopToolRegistrar,
+  spec: DesktopToolSpec<TParams>,
+): void {
+  pi.registerTool<TParams, Record<string, unknown>>({
+    name: spec.name,
+    label: spec.label,
+    description: spec.description,
+    promptSnippet: spec.promptSnippet,
+    parameters: spec.parameters,
+    executionMode: "sequential",
+    async execute(_toolCallId, params) {
+      return spec.run(params);
+    },
+  });
+}
+
+export function registerDesktopTools(pi: DesktopToolRegistrar, runtime: DesktopToolRuntime): void {
+  const specs = createDesktopToolSpecs(runtime);
+  registerToolSpec(pi, specs.windows);
+  registerToolSpec(pi, specs.observe);
+  registerToolSpec(pi, specs.showHud);
+  registerToolSpec(pi, specs.clearHud);
 }

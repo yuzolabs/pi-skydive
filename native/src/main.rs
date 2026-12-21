@@ -1,5 +1,8 @@
 mod audio;
+mod desktop;
+mod hud;
 mod ipc;
+mod uia;
 
 const PACKAGE_NAME: &str = "pi-skydive-native";
 

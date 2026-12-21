@@ -1,8 +1,12 @@
 import {
   type CommandKind,
+  type CommandParams,
   type CommandResponse,
   type HelloAckMessage,
+  type ListWindowsData,
+  type ObservationData,
   PROTOCOL_VERSION,
+  parseCommandData,
   parseJsonLine,
   parseNativeMessage,
 } from "./protocol";
@@ -22,6 +26,7 @@ export type IpcErrorCode =
   | "transport_closed"
   | "command_timeout"
   | "native_error"
+  | "invalid_response"
   | "not_ready";
 
 export class IpcError extends Error {
@@ -43,12 +48,17 @@ export interface TargetState {
 export interface CommandInput {
   commandId: string;
   kind: CommandKind;
+  params?: CommandParams;
 }
 
-export interface CommandResult {
-  commandId: string;
-  status: "ok";
-}
+export type CommandResult =
+  | { commandId: string; status: "ok"; kind: "list_windows"; data: ListWindowsData }
+  | { commandId: string; status: "ok"; kind: "observe"; data: ObservationData }
+  | {
+      commandId: string;
+      status: "ok";
+      kind: "ping" | "show_hud" | "clear_hud" | "mock_stop" | "shutdown";
+    };
 
 export interface IpcSessionOptions {
   sessionId: string;
@@ -60,6 +70,7 @@ export interface IpcSessionOptions {
 type SessionState = "idle" | "connecting" | "ready" | "stopped";
 
 interface PendingCommand {
+  kind: CommandKind;
   resolve: (result: CommandResult) => void;
   reject: (error: IpcError) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -171,7 +182,7 @@ export class IpcSession {
         this.pending.delete(input.commandId);
         reject(new IpcError("command_timeout", `command ${input.commandId} timed out`));
       }, timeoutMs);
-      this.pending.set(input.commandId, { resolve, reject, timer });
+      this.pending.set(input.commandId, { kind: input.kind, resolve, reject, timer });
     });
     sendMessage(this.transport, {
       type: "command",
@@ -183,6 +194,7 @@ export class IpcSession {
       permission_generation: this.permissionGeneration,
       interrupt_generation: this.interruptGeneration,
       kind: input.kind,
+      ...(input.params === undefined ? {} : { params: input.params }),
     });
     return promise;
   }
@@ -265,8 +277,34 @@ export class IpcSession {
     this.pending.delete(message.command_id);
     clearTimeout(pending.timer);
     if (message.status === "ok") {
-      pending.resolve({ commandId: message.command_id, status: "ok" });
-      return;
+      const parsed = parseCommandData(pending.kind, message.data);
+      if (!parsed.ok) {
+        this.protocolErrors.push(parsed.error);
+        pending.reject(new IpcError("invalid_response", parsed.error));
+        return;
+      }
+      const value = parsed.value;
+      switch (value.kind) {
+        case "list_windows":
+          pending.resolve({
+            commandId: message.command_id,
+            status: "ok",
+            kind: "list_windows",
+            data: value.data,
+          });
+          return;
+        case "observe":
+          pending.resolve({
+            commandId: message.command_id,
+            status: "ok",
+            kind: "observe",
+            data: value.data,
+          });
+          return;
+        default:
+          pending.resolve({ commandId: message.command_id, status: "ok", kind: value.kind });
+          return;
+      }
     }
     pending.reject(
       new IpcError(

@@ -40,6 +40,7 @@
     "lint:md": "markdownlint-cli2 \"**/*.md\"",
     "lint:docs": "textlint README.md AGENTS.md \"docs/**/*.md\"",
     "test": "uv run --no-project --with pyyaml==6.0.3 python -B -m unittest discover -s .github/tests",
+    "verify:desktop-hud": "bun scripts/verify-desktop-hud.ts",
     "verify:integrity": "bun scripts/verify-integrity.ts",
     "verify:install-routes": "bun scripts/verify-install-routes.ts",
     "verify:ipc": "bun scripts/verify-ipc-roundtrip.ts",

@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { handleSkydiveCommand, SkydiveRuntime } from "./commands/skydive";
+import { handleSkydiveCommand, registerDesktopTools, SkydiveRuntime } from "./commands/skydive";
 import { type AssertInstallationOptions, assertInstallationIntact } from "./integrity/startup";
 
 export const PACKAGE_NAME = "pi-skydive";
@@ -29,6 +29,7 @@ export function registerExtension(
       await handleSkydiveCommand(args, runtime);
     },
   });
+  registerDesktopTools(pi, runtime);
   pi.on("session_shutdown", async (_event, ctx) => {
     runtime.setNotify(notifyFromContext(ctx));
     await runtime.stop();

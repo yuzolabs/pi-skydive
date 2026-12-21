@@ -3,6 +3,12 @@ use std::io::{BufRead, Write};
 
 use json::{JsonObject, JsonValue, object_to_json, parse_object};
 
+use crate::desktop;
+use crate::hud::HudService;
+use crate::hud::geometry::HudSpec;
+use crate::uia::cua;
+use crate::uia::observation::{self, ObservationStore};
+
 pub mod json;
 
 pub const PROTOCOL_VERSION: i64 = 1;
@@ -29,6 +35,8 @@ pub struct NativeSession {
     targets: HashMap<String, TargetHistory>,
     seen_commands: HashSet<String>,
     stopped: bool,
+    observations: ObservationStore,
+    hud: HudService,
 }
 
 impl Default for NativeSession {
@@ -47,6 +55,8 @@ impl NativeSession {
             targets: HashMap::new(),
             seen_commands: HashSet::new(),
             stopped: false,
+            observations: ObservationStore::new(),
+            hud: HudService::new(),
         }
     }
 
@@ -201,13 +211,29 @@ impl NativeSession {
         let Some(kind) = string_field(object, "kind") else {
             return vec![self.error_response(&command_id, "invalid_message", "kind is required")];
         };
-        if !matches!(kind, "ping" | "observe" | "mock_stop" | "shutdown") {
+        if !matches!(
+            kind,
+            "ping"
+                | "list_windows"
+                | "observe"
+                | "show_hud"
+                | "clear_hud"
+                | "mock_stop"
+                | "shutdown"
+        ) {
             return vec![self.error_response(
                 &command_id,
                 "invalid_message",
                 &format!("unsupported command kind: {kind}"),
             )];
         }
+        let params = object
+            .get("params")
+            .and_then(|value| match value {
+                JsonValue::Object(map) => Some(map.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
 
         let switching_target = self.current_target_id.as_deref() != Some(target_id);
         if switching_target
@@ -273,8 +299,150 @@ impl NativeSession {
         self.seen_commands.insert(command_id.clone());
 
         match kind {
-            "ping" | "observe" => vec![self.ok_response(&command_id)],
+            "ping" => vec![self.ok_response(&command_id)],
+            "list_windows" => match desktop::list_windows() {
+                Ok(windows) => {
+                    let displays = desktop::list_displays().unwrap_or_default();
+                    let display_values = displays
+                        .iter()
+                        .map(|display| {
+                            JsonValue::Object(JsonObject::from([
+                                ("id".to_string(), JsonValue::String(display.id.clone())),
+                                (
+                                    "bounds".to_string(),
+                                    observation::rect_to_json(&display.bounds),
+                                ),
+                                (
+                                    "work_area".to_string(),
+                                    observation::rect_to_json(&display.work_area),
+                                ),
+                                (
+                                    "dpi".to_string(),
+                                    JsonValue::Integer(i64::from(display.dpi)),
+                                ),
+                                (
+                                    "scale_percent".to_string(),
+                                    JsonValue::Integer(i64::from(display.scale_percent)),
+                                ),
+                            ]))
+                        })
+                        .collect();
+                    let data = JsonValue::Object(JsonObject::from([
+                        (
+                            "windows".to_string(),
+                            JsonValue::Array(
+                                windows.iter().map(observation::window_to_json).collect(),
+                            ),
+                        ),
+                        ("displays".to_string(), JsonValue::Array(display_values)),
+                    ]));
+                    vec![self.ok_response_with_data(&command_id, data)]
+                }
+                Err(message) => {
+                    vec![self.error_response(&command_id, "observation_failed", &message)]
+                }
+            },
+            "observe" => {
+                let hwnd = integer_param(&params, "hwnd")
+                    .or_else(|| desktop::hwnd_from_target_id(target_id));
+                let Some(hwnd) = hwnd else {
+                    return vec![self.error_response(
+                        &command_id,
+                        "invalid_target",
+                        "target_id does not identify a window",
+                    )];
+                };
+                let include_image = bool_param(&params, "include_image").unwrap_or(true);
+                let query = string_param(&params, "query");
+                match observation::observe(
+                    target_id,
+                    target_version,
+                    observation_id,
+                    hwnd,
+                    include_image,
+                    query,
+                ) {
+                    Ok(result) => {
+                        let replaced = self.observations.current(target_id).is_some();
+                        let _ = self.observations.insert(result.clone());
+                        if replaced
+                            || self.hud.active().is_some_and(|active| {
+                                active.observation_id != result.observation_id
+                            })
+                        {
+                            let _ = self.hud.clear();
+                        }
+                        vec![self.ok_response_with_data(&command_id, result.to_json())]
+                    }
+                    Err(message) => {
+                        vec![self.error_response(&command_id, "observation_failed", &message)]
+                    }
+                }
+            }
+            "show_hud" => {
+                let Some(current) = self.observations.by_id(observation_id).cloned() else {
+                    return vec![self.error_response(
+                        &command_id,
+                        "stale_observation",
+                        "observation is not available",
+                    )];
+                };
+                if current.target_id != target_id {
+                    return vec![self.error_response(
+                        &command_id,
+                        "stale_observation",
+                        "observation belongs to a different target",
+                    )];
+                }
+                let selector = string_param(&params, "element_id")
+                    .or_else(|| string_param(&params, "selector"));
+                let Some(selector) = selector else {
+                    return vec![self.error_response(
+                        &command_id,
+                        "invalid_message",
+                        "element_id or selector is required",
+                    )];
+                };
+                let Some(element) = current.find_element(selector).cloned() else {
+                    return vec![self.error_response(
+                        &command_id,
+                        "element_not_found",
+                        "element was not found in the observation",
+                    )];
+                };
+                let label = string_param(&params, "label")
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| element.display_label());
+                let spec = HudSpec {
+                    target_id: current.target_id.clone(),
+                    observation_id: current.observation_id.clone(),
+                    element_id: element.element_id.clone(),
+                    element_bounds: element.bounds,
+                    window_bounds: current.window.bounds,
+                    label,
+                    hwnd: current.window.hwnd,
+                };
+                if !desktop::is_window(current.window.hwnd) {
+                    return vec![self.error_response(
+                        &command_id,
+                        "target_missing",
+                        "target window is no longer available",
+                    )];
+                }
+                match self.hud.show(spec) {
+                    Ok(()) => vec![self.ok_response(&command_id)],
+                    Err(message) => {
+                        vec![self.error_response(&command_id, "hud_failed", &message)]
+                    }
+                }
+            }
+            "clear_hud" => match self.hud.clear() {
+                Ok(()) => vec![self.ok_response(&command_id)],
+                Err(message) => vec![self.error_response(&command_id, "hud_failed", &message)],
+            },
             "mock_stop" => {
+                let _ = self.hud.clear();
+                cua::shutdown_driver();
                 self.interrupt_generation += 1;
                 self.stopped = true;
                 let session_id = self.session_id.clone().unwrap_or_default();
@@ -292,10 +460,14 @@ impl NativeSession {
                 };
                 vec![self.ok_response(&command_id), stop]
             }
-            "shutdown" => vec![Outgoing {
-                line: self.ok_response(&command_id).line,
-                exit_after: true,
-            }],
+            "shutdown" => {
+                let _ = self.hud.clear();
+                cua::shutdown_driver();
+                vec![Outgoing {
+                    line: self.ok_response(&command_id).line,
+                    exit_after: true,
+                }]
+            }
             _ => unreachable!("command kind was validated above"),
         }
     }
@@ -306,6 +478,18 @@ impl NativeSession {
                 ("type", JsonValue::String("response".to_string())),
                 ("command_id", JsonValue::String(command_id.to_string())),
                 ("status", JsonValue::String("ok".to_string())),
+            ]),
+            exit_after: false,
+        }
+    }
+
+    fn ok_response_with_data(&self, command_id: &str, data: JsonValue) -> Outgoing {
+        Outgoing {
+            line: object_to_json(&[
+                ("type", JsonValue::String("response".to_string())),
+                ("command_id", JsonValue::String(command_id.to_string())),
+                ("status", JsonValue::String("ok".to_string())),
+                ("data", data),
             ]),
             exit_after: false,
         }
@@ -333,6 +517,35 @@ impl NativeSession {
             ]),
             exit_after: false,
         }
+    }
+}
+
+impl Drop for NativeSession {
+    fn drop(&mut self) {
+        self.hud.shutdown();
+        cua::shutdown_driver();
+    }
+}
+
+fn string_param<'a>(params: &'a JsonObject, key: &str) -> Option<&'a str> {
+    match params.get(key) {
+        Some(JsonValue::String(value)) => Some(value),
+        _ => None,
+    }
+}
+
+fn integer_param(params: &JsonObject, key: &str) -> Option<i64> {
+    match params.get(key) {
+        Some(JsonValue::Integer(value)) => Some(*value),
+        Some(JsonValue::Float(value)) if value.fract() == 0.0 => Some(*value as i64),
+        _ => None,
+    }
+}
+
+fn bool_param(params: &JsonObject, key: &str) -> Option<bool> {
+    match params.get(key) {
+        Some(JsonValue::Bool(value)) => Some(*value),
+        _ => None,
     }
 }
 
