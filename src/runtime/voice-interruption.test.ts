@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type BrowserDriver, BrowserSession } from "../browser/session";
+import type { PageSnapshot, TabInfo } from "../browser/types";
 import type { DesktopInputTransport } from "../desktop/input";
 import type { ObservationData } from "../ipc/protocol";
 import type { StopController } from "../operation/stop";
@@ -134,6 +138,101 @@ describe("SkydiveRuntime voice interruption", () => {
     expect(resumed.state).toBe("executing");
     expect(harness.stopController().isInterrupted).toBe(false);
     expect(harness.resumes).toBe(2);
+  });
+
+  test("a browser tab correction reobserves the tab while operations are paused", async () => {
+    const snapshots: string[] = [];
+    const tab: TabInfo = {
+      tabId: "tab-1",
+      url: "http://localhost:3000/",
+      title: "Local test",
+      openedByTask: true,
+    };
+    const snapshot: PageSnapshot = {
+      tabId: "tab-1",
+      url: "http://localhost:3000/",
+      title: "Local test",
+      sceneRevision: 1,
+      dom: { nodeId: "root", tagName: "body", attributes: {}, children: [] },
+      accessibility: {
+        nodeId: "a11y-root",
+        role: "WebArea",
+        name: "Local test",
+        children: [],
+      },
+    };
+    const driver: BrowserDriver = {
+      async launch() {},
+      async close() {},
+      async setNavigationGuard() {},
+      async listTabs() {
+        return [tab];
+      },
+      async openTab() {
+        return tab;
+      },
+      async closeTab() {},
+      async activateTab() {},
+      async navigate() {},
+      async snapshot(tabId) {
+        snapshots.push(tabId);
+        return snapshot;
+      },
+      async listFields() {
+        return [];
+      },
+      async fillField() {},
+      async uploadFile() {},
+      async setChecked() {},
+      async selectOption() {},
+      async clickElement() {},
+      async listDownloads() {
+        return [];
+      },
+      async cancelDownload() {},
+    };
+    let resumes = 0;
+    const transport: DesktopInputTransport = {
+      async execute() {},
+      async emergencyStop() {},
+      async interrupt() {
+        return 1;
+      },
+      async resume() {
+        resumes += 1;
+      },
+    };
+    const runtime = new SkydiveRuntime(() => {}, { desktopTransport: transport });
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    const stopController = (runtime as unknown as { stopController: StopController })
+      .stopController;
+    const session = new BrowserSession({
+      driver,
+      profileBaseDir: join(tmpdir(), "skydive-voice-browser-correction"),
+      profileId: "default",
+      inputEnabled: true,
+      stop: stopController,
+      authorizer: async () => ({ kind: "allow" }),
+    });
+    await session.start();
+    (
+      runtime as unknown as { browserOperations: { browserSession: BrowserSession | null } }
+    ).browserOperations.browserSession = session;
+    (runtime as unknown as { lastBrowserTabId: string | null }).lastBrowserTabId = "tab-1";
+    runtime.startVoiceSession();
+    runtime.notifyVoiceExecuting();
+    const started = await runtime.handleVoiceSpeechStarted();
+    expect(started.interrupted).toBe(true);
+    expect(stopController.isInterrupted).toBe(true);
+    const outcome = await runtime.handleVoiceSpeechFinal({
+      text: "違う、右のボタン",
+      generation: started.generation,
+    });
+    expect(outcome).toMatchObject({ kind: "correction", reobserved: true });
+    expect(snapshots).toEqual(["tab-1"]);
+    expect(runtime.voiceState).toBe("reobserving");
+    expect(stopController.isInterrupted).toBe(false);
+    expect(resumes).toBe(1);
   });
 
   test("stop requests keep operations paused until the user resumes", async () => {

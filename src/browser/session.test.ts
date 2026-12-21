@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { StopController } from "../operation/stop";
 import { type BrowserDriver, BrowserSession, type BrowserSessionOptions } from "./session";
 import {
   type BrowserAuthorizationRequest,
@@ -266,6 +267,21 @@ describe("BrowserSession", () => {
     }
     expect(snapshot.value.dom.tagName).toBe("body");
     expect(snapshot.value.accessibility.role).toBe("WebArea");
+  });
+
+  test("keeps read-only snapshot and field listing available while interrupted", async () => {
+    const driver = new FakeDriver();
+    const stop = new StopController();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    const session = createSession(driver, { inputEnabled: true, stop });
+    await session.start();
+    stop.interrupt("speech_started");
+    expect((await session.snapshot("tab-1")).kind).toBe("ok");
+    expect((await session.listFields("tab-1")).kind).toBe("ok");
+    expect(await session.navigate("tab-1", "http://localhost:3000/next")).toEqual({
+      kind: "blocked",
+      reason: "stopped",
+    });
   });
 
   test("rejects snapshotting a non-local tab", async () => {

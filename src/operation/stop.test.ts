@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { StopController, StopRequestedError, waitForStop, withRetry } from "./stop";
+import { awaitWithStop, StopController, StopRequestedError, waitForStop, withRetry } from "./stop";
 
 describe("stop controller", () => {
   test("notifies listeners once and makes waitForStop resolve early", async () => {
@@ -168,6 +168,21 @@ describe("stop controller interruption", () => {
     expect(stop.isInterrupted).toBe(false);
     expect(stops).toEqual(["emergency_stop"]);
     expect(stop.interrupt("speech_started")).toBe(2);
+  });
+
+  test("terminal waits ignore interruption and abort only on stop", async () => {
+    const stop = new StopController();
+    let finish: (value: string) => void = () => {};
+    const pending = awaitWithStop(
+      new Promise<string>((resolve) => {
+        finish = resolve;
+      }),
+      stop,
+      "terminal",
+    );
+    stop.interrupt("speech_started");
+    finish("completed");
+    await expect(pending).resolves.toBe("completed");
   });
 
   test("aborts pending operations and retries on interruption", async () => {

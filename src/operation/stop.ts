@@ -115,14 +115,28 @@ export class StopController {
   }
 }
 
-export async function awaitWithStop<T>(promise: Promise<T>, stop: StopController): Promise<T> {
+export type StopWaitMode = "abort" | "terminal";
+
+function isHalted(stop: StopController, mode: StopWaitMode): boolean {
+  return mode === "terminal" ? stop.isStopped : stop.isAborted;
+}
+
+function subscribeHalt(stop: StopController, mode: StopWaitMode, listener: () => void): () => void {
+  return mode === "terminal" ? stop.onStop(listener) : stop.onAbort(listener);
+}
+
+export async function awaitWithStop<T>(
+  promise: Promise<T>,
+  stop: StopController,
+  mode: StopWaitMode = "abort",
+): Promise<T> {
   void promise.catch(() => undefined);
   let unsubscribe: () => void = () => {};
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        unsubscribe = stop.onAbort(() => {
+        unsubscribe = subscribeHalt(stop, mode, () => {
           reject(new StopRequestedError());
         });
       }),
@@ -132,8 +146,12 @@ export async function awaitWithStop<T>(promise: Promise<T>, stop: StopController
   }
 }
 
-export function waitForStop(stop: StopController, delayMs: number): Promise<void> {
-  if (stop.isAborted) {
+export function waitForStop(
+  stop: StopController,
+  delayMs: number,
+  mode: StopWaitMode = "abort",
+): Promise<void> {
+  if (isHalted(stop, mode)) {
     return Promise.resolve();
   }
   return new Promise((resolveWait) => {
@@ -152,7 +170,7 @@ export function waitForStop(stop: StopController, delayMs: number): Promise<void
       resolveWait();
     };
     timer = setTimeout(finish, delayMs);
-    unsubscribe = stop.onAbort(finish);
+    unsubscribe = subscribeHalt(stop, mode, finish);
   });
 }
 
@@ -165,23 +183,28 @@ export async function withRetry<T>(
   operation: (attempt: number) => Promise<T>,
   stop: StopController,
   options: RetryOptions,
+  mode: StopWaitMode = "abort",
 ): Promise<T> {
   const attempts = Math.max(1, Math.floor(options.attempts));
   let lastError: unknown;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    stop.throwIfStopped();
+    if (isHalted(stop, mode)) {
+      throw new StopRequestedError();
+    }
     try {
       return await operation(attempt);
     } catch (error) {
-      if (stop.isAborted || error instanceof StopRequestedError) {
+      if (isHalted(stop, mode) || error instanceof StopRequestedError) {
         throw new StopRequestedError();
       }
       lastError = error;
       if (attempt === attempts) {
         break;
       }
-      await waitForStop(stop, options.delayMs);
-      stop.throwIfStopped();
+      await waitForStop(stop, options.delayMs, mode);
+      if (isHalted(stop, mode)) {
+        throw new StopRequestedError();
+      }
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
