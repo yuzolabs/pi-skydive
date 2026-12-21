@@ -298,8 +298,6 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
         reobserved = false;
       }
     } else if (browserTabId !== null) {
-      this.stopController.resume();
-      await this.desktopTransport.resume();
       reobserved = await this.browserOperations.reobserveTab(browserTabId);
       if (reobserved) {
         this.stopController.interrupt("speech_started");

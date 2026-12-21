@@ -777,8 +777,8 @@ fn integer_field(object: &JsonObject, key: &str) -> Option<i64> {
 
 pub fn run_stdio() -> std::io::Result<()> {
     let (sender, receiver) = mpsc::channel::<String>();
-    let interrupt_counter = Arc::new(AtomicU64::new(0));
-    let reader_counter = Arc::clone(&interrupt_counter);
+    let mut session = NativeSession::new();
+    let reader_counter = Arc::clone(&session.interrupt_counter);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let reader = stdin.lock();
@@ -803,8 +803,6 @@ pub fn run_stdio() -> std::io::Result<()> {
         }
     });
     let mut stdout = std::io::stdout();
-    let mut session = NativeSession::new();
-    session.interrupt_counter = interrupt_counter;
     loop {
         let trimmed = match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(line) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
