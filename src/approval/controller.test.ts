@@ -12,12 +12,24 @@ const destination: SendDestination = { providerId: "openai", modelId: "gpt-test"
 const otherProvider: SendDestination = { providerId: "anthropic", modelId: "claude-test" };
 const otherModel: SendDestination = { providerId: "openai", modelId: "gpt-other" };
 
-function target(overrides: Partial<TargetDescriptor> & { targetId: string }): TargetDescriptor {
+function windowTarget(input: { targetId: string; openedByTask?: boolean }): TargetDescriptor {
   return {
-    targetId: overrides.targetId,
-    kind: overrides.kind ?? "window",
-    openedByTask: overrides.openedByTask ?? false,
-    ...(overrides.site === undefined ? {} : { site: overrides.site }),
+    kind: "window",
+    targetId: input.targetId,
+    openedByTask: input.openedByTask ?? false,
+  };
+}
+
+function tabTarget(input: {
+  targetId: string;
+  site: string;
+  openedByTask?: boolean;
+}): TargetDescriptor {
+  return {
+    kind: "tab",
+    targetId: input.targetId,
+    site: input.site,
+    openedByTask: input.openedByTask ?? false,
   };
 }
 
@@ -27,9 +39,13 @@ function request(
 ): OperationRequest {
   return {
     kind,
-    target: overrides.target ?? target({ targetId: "window:10" }),
+    target: overrides.target ?? windowTarget({ targetId: "window:10" }),
     origin: overrides.origin ?? "user",
     withinRequestScope: overrides.withinRequestScope ?? true,
+    draft: overrides.draft ?? false,
+    guidanceOnly: overrides.guidanceOnly ?? false,
+    ...(overrides.observationId === undefined ? {} : { observationId: overrides.observationId }),
+    ...(overrides.elementId === undefined ? {} : { elementId: overrides.elementId }),
   };
 }
 
@@ -37,7 +53,7 @@ function startedController(): ApprovalController {
   const controller = new ApprovalController();
   controller.beginSession({
     sessionId: "session-1",
-    target: target({ targetId: "window:10" }),
+    target: windowTarget({ targetId: "window:10" }),
   });
   return controller;
 }
@@ -61,12 +77,24 @@ describe("ApprovalController session lifecycle", () => {
       source: "user_button",
       destination,
       target: operation.target,
-      draft: false,
     });
     const before = controller.currentGeneration;
     controller.beginSession({ sessionId: "session-2" });
     expect(controller.currentGeneration).toBeGreaterThan(before);
     expect(controller.snapshot().approvedTargetIds).toEqual([]);
+    expect(controller.snapshot().sendPermission).toBeNull();
+  });
+
+  test("resetForSessionChange returns to final mode and clears grants", () => {
+    const controller = startedController();
+    controller.setMode("full", "user_key");
+    controller.grantSendPermission({
+      source: "user_button",
+      destination,
+      target: windowTarget({ targetId: "window:10" }),
+    });
+    controller.resetForSessionChange();
+    expect(controller.currentMode).toBe("final");
     expect(controller.snapshot().sendPermission).toBeNull();
   });
 
@@ -88,8 +116,7 @@ describe("ApprovalController session lifecycle", () => {
 describe("ApprovalController operation decisions", () => {
   test("allows normal operations without approval in final mode", () => {
     const controller = startedController();
-    const decision = controller.evaluateOperation(request("normal"));
-    expect(decision).toEqual({ kind: "allow" });
+    expect(controller.evaluateOperation(request("normal"))).toEqual({ kind: "allow" });
   });
 
   test("requires operation approval for important and unknown operations in final mode", () => {
@@ -116,9 +143,42 @@ describe("ApprovalController operation decisions", () => {
     });
   });
 
+  test("never auto-allows sending a draft request in full mode", () => {
+    const controller = startedController();
+    controller.setMode("full", "user_key");
+    expect(controller.evaluateOperation(request("send", { draft: true }))).toEqual({
+      kind: "require_operation_approval",
+      reason: "draft_send_requires_approval",
+    });
+    expect(controller.evaluateOperation(request("send", { draft: false }))).toEqual({
+      kind: "allow",
+    });
+    expect(
+      controller.evaluateOperation(request("send", { draft: true, withinRequestScope: false })),
+    ).toEqual({
+      kind: "require_operation_approval",
+      reason: "outside_request_scope",
+    });
+  });
+
+  test("denies any real input when the request is guidance only", () => {
+    const controller = startedController();
+    controller.setMode("full", "user_key");
+    expect(controller.evaluateOperation(request("normal", { guidanceOnly: true }))).toEqual({
+      kind: "deny",
+      reason: "guidance_only_no_input",
+    });
+    expect(
+      controller.approveOperation(request("normal", { guidanceOnly: true }), "user_key"),
+    ).toEqual({
+      kind: "rejected",
+      reason: "guidance_only_no_input",
+    });
+  });
+
   test("reconfirms a new target in final mode and allows it once approved", () => {
     const controller = startedController();
-    const newTarget = target({ targetId: "window:99", kind: "tab", site: "example.test" });
+    const newTarget = tabTarget({ targetId: "tab:99", site: "example.test" });
     expect(controller.evaluateOperation(request("normal", { target: newTarget }))).toEqual({
       kind: "require_reconfirmation",
       reason: "new_target_in_final_mode",
@@ -135,19 +195,35 @@ describe("ApprovalController operation decisions", () => {
     });
   });
 
+  test("treats a different site on the same tab as a target expansion", () => {
+    const controller = startedController();
+    const original = tabTarget({ targetId: "tab:1", site: "example.test" });
+    controller.approveOperation(request("normal", { target: original }), "user_key");
+    const moved = tabTarget({ targetId: "tab:1", site: "other.test" });
+    expect(controller.evaluateOperation(request("normal", { target: moved }))).toEqual({
+      kind: "require_reconfirmation",
+      reason: "new_target_in_final_mode",
+      requiresOperationApproval: true,
+      requiresSendPermission: true,
+    });
+  });
+
   test("full mode allows a task-opened target but reconfirms an unrelated existing screen", () => {
     const controller = startedController();
     controller.setMode("full", "user_button");
-    const opened = target({
+    const opened = tabTarget({
       targetId: "tab:2",
-      kind: "tab",
       site: "example.test",
       openedByTask: true,
     });
     expect(controller.evaluateOperation(request("normal", { target: opened }))).toEqual({
       kind: "allow",
     });
-    const unrelated = target({ targetId: "tab:3", kind: "tab", openedByTask: false });
+    const unrelated = tabTarget({
+      targetId: "tab:3",
+      site: "example.test",
+      openedByTask: false,
+    });
     expect(controller.evaluateOperation(request("normal", { target: unrelated }))).toEqual({
       kind: "require_reconfirmation",
       reason: "unrelated_existing_screen",
@@ -158,9 +234,8 @@ describe("ApprovalController operation decisions", () => {
 
   test("rejects target expansion or scope expansion requested by screen content", () => {
     const controller = startedController();
-    const approved = request("normal");
-    controller.approveOperation(approved, "user_key");
-    const newTarget = target({ targetId: "window:200" });
+    controller.approveOperation(request("normal"), "user_key");
+    const newTarget = windowTarget({ targetId: "window:200" });
     expect(
       controller.evaluateOperation(request("normal", { target: newTarget, origin: "screen_text" })),
     ).toEqual({ kind: "deny", reason: "screen_content_cannot_expand_scope" });
@@ -195,6 +270,19 @@ describe("ApprovalController approval sources", () => {
     });
   });
 
+  test("rejects approving a screen-content target expansion", () => {
+    const controller = startedController();
+    const expanded = request("normal", {
+      origin: "screen_text",
+      target: windowTarget({ targetId: "window:200" }),
+    });
+    expect(controller.approveOperation(expanded, "user_key")).toEqual({
+      kind: "rejected",
+      reason: "screen_content_cannot_expand_target",
+    });
+    expect(controller.snapshot().approvedTargetIds).not.toContain("window:200");
+  });
+
   test("only a user can escalate to full operation mode", () => {
     const controller = startedController();
     for (const source of ["user_voice", "screen_text", "model"] as const) {
@@ -212,14 +300,19 @@ describe("ApprovalController approval sources", () => {
     expect(controller.setMode("full", "user_key")).toEqual({ kind: "granted" });
   });
 
-  test("an operation grant is consumed once and bound to the session and generation", () => {
+  test("an operation grant is consumed once and bound to the session, generation, and operation", () => {
     const controller = startedController();
-    const operation = request("purchase");
+    const operation = request("delete", { observationId: "obs-1", elementId: "draft-delete" });
     const approval = controller.approveOperation(operation, "user_button");
     expect(approval.kind).toBe("granted");
     if (approval.kind !== "granted") {
       return;
     }
+    const otherElement = request("delete", {
+      observationId: "obs-1",
+      elementId: "account-delete",
+    });
+    expect(controller.authorizeOperation(otherElement, approval.grant)).toBe(false);
     expect(controller.authorizeOperation(operation, approval.grant)).toBe(true);
     expect(controller.authorizeOperation(operation, approval.grant)).toBe(false);
     const second = controller.approveOperation(operation, "user_button");
@@ -234,105 +327,105 @@ describe("ApprovalController approval sources", () => {
 describe("ApprovalController send permission", () => {
   test("requires an initial send permission and allows the selected target afterward", () => {
     const controller = startedController();
-    const operation = target({ targetId: "window:10" });
-    expect(controller.evaluateSend({ destination, target: operation, draft: false })).toEqual({
+    const operation = windowTarget({ targetId: "window:10" });
+    expect(controller.evaluateSend({ destination, target: operation })).toEqual({
       kind: "require_send_permission",
       reason: "initial_permission_required",
     });
     expect(
-      controller.grantSendPermission({
-        source: "user_button",
-        destination,
-        target: operation,
-        draft: false,
-      }),
+      controller.grantSendPermission({ source: "user_button", destination, target: operation }),
     ).toEqual({ kind: "granted" });
-    expect(controller.evaluateSend({ destination, target: operation, draft: false })).toEqual({
-      kind: "allow",
-    });
+    expect(controller.evaluateSend({ destination, target: operation })).toEqual({ kind: "allow" });
   });
 
   test("requires reconfirmation when the destination changes", () => {
     const controller = startedController();
-    const operation = target({ targetId: "window:10" });
-    controller.grantSendPermission({
-      source: "user_key",
-      destination,
-      target: operation,
-      draft: false,
+    const operation = windowTarget({ targetId: "window:10" });
+    controller.grantSendPermission({ source: "user_key", destination, target: operation });
+    expect(controller.evaluateSend({ destination: otherProvider, target: operation })).toEqual({
+      kind: "require_send_permission",
+      reason: "destination_changed",
     });
-    expect(
-      controller.evaluateSend({ destination: otherProvider, target: operation, draft: false }),
-    ).toEqual({ kind: "require_send_permission", reason: "destination_changed" });
+    expect(controller.evaluateSend({ destination: otherModel, target: operation })).toEqual({
+      kind: "require_send_permission",
+      reason: "destination_changed",
+    });
   });
 
   test("requires reconfirmation for an unrelated existing screen and a different site", () => {
     const controller = startedController();
-    const approved = target({ targetId: "tab:1", kind: "tab", site: "example.test" });
-    controller.grantSendPermission({
-      source: "user_button",
-      destination,
-      target: approved,
-      draft: false,
-    });
-    const unrelated = target({ targetId: "tab:9", kind: "tab", site: "other.test" });
-    expect(controller.evaluateSend({ destination, target: unrelated, draft: false })).toEqual({
+    const approved = tabTarget({ targetId: "tab:1", site: "example.test" });
+    controller.grantSendPermission({ source: "user_button", destination, target: approved });
+    const unrelated = tabTarget({ targetId: "tab:9", site: "other.test" });
+    expect(controller.evaluateSend({ destination, target: unrelated })).toEqual({
       kind: "require_send_permission",
       reason: "unrelated_existing_screen",
     });
-    const otherSite = target({ targetId: "tab:1", kind: "tab", site: "other.test" });
-    expect(controller.evaluateSend({ destination, target: otherSite, draft: false })).toEqual({
+    const otherSite = tabTarget({ targetId: "tab:1", site: "other.test" });
+    expect(controller.evaluateSend({ destination, target: otherSite })).toEqual({
       kind: "require_send_permission",
       reason: "different_site",
     });
   });
 
-  test("never allows sending a draft request in either mode", () => {
+  test("does not let an operation approval grant send permission", () => {
     const controller = startedController();
-    const operation = target({ targetId: "window:10" });
-    controller.setMode("full", "user_key");
-    expect(controller.evaluateSend({ destination, target: operation, draft: true })).toEqual({
-      kind: "deny",
-      reason: "draft_request_cannot_send",
+    const target = tabTarget({ targetId: "tab:1", site: "example.test" });
+    controller.approveOperation(request("normal", { target }), "user_key");
+    expect(controller.evaluateSend({ destination, target })).toEqual({
+      kind: "require_send_permission",
+      reason: "initial_permission_required",
     });
-    expect(
-      controller.grantSendPermission({
-        source: "user_button",
-        destination,
-        target: operation,
-        draft: true,
-      }),
-    ).toEqual({ kind: "rejected", reason: "draft_request_cannot_send" });
+  });
+
+  test("allows sending a task-opened target in full mode after initial permission", () => {
+    const controller = startedController();
+    controller.setMode("full", "user_key");
+    const initial = windowTarget({ targetId: "window:10" });
+    controller.grantSendPermission({ source: "user_key", destination, target: initial });
+    const opened = tabTarget({ targetId: "tab:5", site: "example.test", openedByTask: true });
+    expect(controller.evaluateSend({ destination, target: opened })).toEqual({ kind: "allow" });
+    const unrelated = tabTarget({ targetId: "tab:6", site: "example.test", openedByTask: false });
+    expect(controller.evaluateSend({ destination, target: unrelated })).toEqual({
+      kind: "require_send_permission",
+      reason: "unrelated_existing_screen",
+    });
+  });
+
+  test("requires target selection for a task-opened target in final mode", () => {
+    const controller = startedController();
+    const initial = windowTarget({ targetId: "window:10" });
+    controller.grantSendPermission({ source: "user_key", destination, target: initial });
+    const opened = tabTarget({ targetId: "tab:5", site: "example.test", openedByTask: true });
+    expect(controller.evaluateSend({ destination, target: opened })).toEqual({
+      kind: "require_send_permission",
+      reason: "target_not_selected",
+    });
   });
 
   test("rejects non-user send permissions", () => {
     const controller = startedController();
-    const operation = target({ targetId: "window:10" });
+    const operation = windowTarget({ targetId: "window:10" });
     for (const source of [
       "user_voice",
       "screen_text",
       "model",
     ] as const satisfies readonly ApprovalSource[]) {
       expect(
-        controller.grantSendPermission({ source, destination, target: operation, draft: false }),
+        controller.grantSendPermission({ source, destination, target: operation }),
       ).toMatchObject({ kind: "rejected" });
     }
   });
 
   test("stop revokes send permission and returns to final mode", () => {
     const controller = startedController();
-    const operation = target({ targetId: "window:10" });
+    const operation = windowTarget({ targetId: "window:10" });
     controller.setMode("full", "user_key");
-    controller.grantSendPermission({
-      source: "user_button",
-      destination,
-      target: operation,
-      draft: false,
-    });
+    controller.grantSendPermission({ source: "user_button", destination, target: operation });
     controller.stop();
     expect(controller.snapshot().sendPermission).toBeNull();
     expect(controller.currentMode).toBe("final");
-    expect(controller.evaluateSend({ destination, target: operation, draft: false })).toEqual({
+    expect(controller.evaluateSend({ destination, target: operation })).toEqual({
       kind: "deny",
       reason: "session_stopped",
     });
@@ -342,6 +435,11 @@ describe("ApprovalController send permission", () => {
 describe("ApprovalController past image resend", () => {
   test("denies resending a captured image to a different provider", () => {
     const controller = startedController();
+    controller.grantSendPermission({
+      source: "user_button",
+      destination,
+      target: windowTarget({ targetId: "window:10" }),
+    });
     controller.registerCapturedImage({ imageId: "img-1", destination });
     expect(controller.evaluateImageResend({ imageId: "img-1", destination })).toEqual({
       kind: "allow",
@@ -350,6 +448,34 @@ describe("ApprovalController past image resend", () => {
       controller.evaluateImageResend({ imageId: "img-1", destination: otherProvider }),
     ).toEqual({ kind: "deny", reason: "cross_provider_image_resend" });
     expect(controller.evaluateImageResend({ imageId: "img-1", destination: otherModel })).toEqual({
+      kind: "require_send_permission",
+      reason: "destination_changed",
+    });
+  });
+
+  test("requires send permission after revocation and on destination change", () => {
+    const controller = startedController();
+    controller.registerCapturedImage({ imageId: "img-1", destination });
+    expect(controller.evaluateImageResend({ imageId: "img-1", destination })).toEqual({
+      kind: "require_send_permission",
+      reason: "initial_permission_required",
+    });
+    controller.grantSendPermission({
+      source: "user_button",
+      destination,
+      target: windowTarget({ targetId: "window:10" }),
+    });
+    controller.revokeSendPermission();
+    expect(controller.evaluateImageResend({ imageId: "img-1", destination })).toEqual({
+      kind: "require_send_permission",
+      reason: "initial_permission_required",
+    });
+    controller.grantSendPermission({
+      source: "user_button",
+      destination: otherModel,
+      target: windowTarget({ targetId: "window:10" }),
+    });
+    expect(controller.evaluateImageResend({ imageId: "img-1", destination })).toEqual({
       kind: "require_send_permission",
       reason: "destination_changed",
     });

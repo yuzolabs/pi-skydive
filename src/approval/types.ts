@@ -11,25 +11,43 @@ export interface SendDestination {
   readonly modelId: string;
 }
 
-export interface TargetDescriptor {
+export interface WindowTarget {
+  readonly kind: "window";
   readonly targetId: string;
-  readonly kind: "window" | "tab";
-  readonly site?: string;
   readonly openedByTask: boolean;
 }
+
+export interface TabTarget {
+  readonly kind: "tab";
+  readonly targetId: string;
+  readonly site: string;
+  readonly openedByTask: boolean;
+}
+
+export type TargetDescriptor = WindowTarget | TabTarget;
 
 export interface OperationRequest {
   readonly kind: OperationKind;
   readonly target: TargetDescriptor;
   readonly origin: RequestOrigin;
   readonly withinRequestScope: boolean;
+  readonly draft: boolean;
+  readonly guidanceOnly: boolean;
+  readonly observationId?: string;
+  readonly elementId?: string;
 }
 
 export type OperationDenyReason =
-  "no_active_session" | "session_stopped" | "screen_content_cannot_expand_scope";
+  | "no_active_session"
+  | "session_stopped"
+  | "screen_content_cannot_expand_scope"
+  | "guidance_only_no_input";
 
 export type OperationApprovalReason =
-  "important_operation" | "unknown_impact" | "outside_request_scope";
+  | "important_operation"
+  | "unknown_impact"
+  | "outside_request_scope"
+  | "draft_send_requires_approval";
 
 export type ReconfirmationReason = "new_target_in_final_mode" | "unrelated_existing_screen";
 
@@ -47,10 +65,12 @@ export type OperationDecision =
 export type ApprovalRejectionReason =
   | "voice_approval_not_allowed"
   | "screen_content_cannot_approve"
+  | "screen_content_cannot_expand_target"
   | "model_cannot_approve"
   | "no_active_session"
   | "session_stopped"
-  | "draft_request_cannot_send";
+  | "guidance_only_no_input"
+  | "user_declined";
 
 export type ApprovalOutcome =
   | { readonly kind: "granted" }
@@ -73,7 +93,7 @@ export type SendPermissionReason =
   | "unrelated_existing_screen"
   | "target_not_selected";
 
-export type SendDenyReason = "no_active_session" | "session_stopped" | "draft_request_cannot_send";
+export type SendDenyReason = "no_active_session" | "session_stopped";
 
 export type SendDecision =
   | { readonly kind: "allow" }
@@ -83,14 +103,12 @@ export type SendDecision =
 export interface SendRequest {
   readonly destination: SendDestination;
   readonly target: TargetDescriptor;
-  readonly draft: boolean;
 }
 
 export interface SendPermissionRequest {
   readonly source: ApprovalSource;
   readonly destination: SendDestination;
   readonly target: TargetDescriptor;
-  readonly draft: boolean;
 }
 
 export type ImageResendDenyReason =

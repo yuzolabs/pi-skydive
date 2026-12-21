@@ -21,6 +21,7 @@ interface SendPermissionState {
   readonly sessionId: string;
   readonly destination: SendDestination;
   readonly targetIds: Set<string>;
+  readonly sites: Set<string>;
 }
 
 interface ImageProvenance {
@@ -46,8 +47,18 @@ function sameDestination(left: SendDestination, right: SendDestination): boolean
   return left.providerId === right.providerId && left.modelId === right.modelId;
 }
 
+function targetSite(target: TargetDescriptor): string {
+  return target.kind === "tab" ? target.site : "";
+}
+
 function operationKey(request: OperationRequest): string {
-  return `${request.kind}|${request.target.targetId}|${request.target.site ?? ""}`;
+  return [
+    request.kind,
+    request.target.targetId,
+    targetSite(request.target),
+    request.observationId ?? "",
+    request.elementId ?? "",
+  ].join("|");
 }
 
 function copyDestination(destination: SendDestination): SendDestination {
@@ -61,7 +72,7 @@ export class ApprovalController {
   private generation = 0;
   private sendPermission: SendPermissionState | null = null;
   private readonly approvedTargetIds = new Set<string>();
-  private readonly approvedSites = new Set<string>();
+  private readonly approvedTargetSites = new Map<string, Set<string>>();
   private readonly operationGrants = new Map<string, OperationGrant>();
   private readonly images = new Map<string, ImageProvenance>();
 
@@ -78,11 +89,7 @@ export class ApprovalController {
     this.stopped = false;
     this.mode = "final";
     this.generation += 1;
-    this.sendPermission = null;
-    this.approvedTargetIds.clear();
-    this.approvedSites.clear();
-    this.operationGrants.clear();
-    this.images.clear();
+    this.clearGrants();
     if (input.target !== undefined) {
       this.approveTarget(input.target);
     }
@@ -92,11 +99,13 @@ export class ApprovalController {
     this.mode = "final";
     this.stopped = true;
     this.generation += 1;
-    this.sendPermission = null;
-    this.approvedTargetIds.clear();
-    this.approvedSites.clear();
-    this.operationGrants.clear();
-    this.images.clear();
+    this.clearGrants();
+  }
+
+  resetForSessionChange(): void {
+    this.mode = "final";
+    this.generation += 1;
+    this.clearGrants();
   }
 
   snapshot(): ApprovalSnapshot {
@@ -134,6 +143,9 @@ export class ApprovalController {
     if (this.stopped) {
       return { kind: "deny", reason: "session_stopped" };
     }
+    if (request.guidanceOnly) {
+      return { kind: "deny", reason: "guidance_only_no_input" };
+    }
     const expansion = this.isTargetExpansion(request.target);
     if (request.origin === "screen_text" && (expansion || !request.withinRequestScope)) {
       return { kind: "deny", reason: "screen_content_cannot_expand_scope" };
@@ -160,6 +172,9 @@ export class ApprovalController {
       return { kind: "allow" };
     }
     if (this.mode === "full" && request.withinRequestScope) {
+      if (request.kind === "send" && request.draft) {
+        return { kind: "require_operation_approval", reason: "draft_send_requires_approval" };
+      }
       return { kind: "allow" };
     }
     if (this.mode === "final") {
@@ -175,6 +190,12 @@ export class ApprovalController {
     const rejection = this.rejectionFor(source);
     if (rejection !== null) {
       return { kind: "rejected", reason: rejection };
+    }
+    if (request.guidanceOnly) {
+      return { kind: "rejected", reason: "guidance_only_no_input" };
+    }
+    if (request.origin === "screen_text" && this.isTargetExpansion(request.target)) {
+      return { kind: "rejected", reason: "screen_content_cannot_expand_target" };
     }
     const sessionId = this.sessionId;
     if (sessionId === null) {
@@ -220,9 +241,6 @@ export class ApprovalController {
     if (this.stopped) {
       return { kind: "deny", reason: "session_stopped" };
     }
-    if (request.draft) {
-      return { kind: "deny", reason: "draft_request_cannot_send" };
-    }
     const permission = this.sendPermission;
     if (permission === null || permission.sessionId !== this.sessionId) {
       return { kind: "require_send_permission", reason: "initial_permission_required" };
@@ -230,16 +248,17 @@ export class ApprovalController {
     if (!sameDestination(permission.destination, request.destination)) {
       return { kind: "require_send_permission", reason: "destination_changed" };
     }
-    const targetAllowed = permission.targetIds.has(request.target.targetId);
-    const siteAllowed = this.isSiteAllowedForSend(request.target);
+    const implicitTaskTarget = this.mode === "full" && request.target.openedByTask;
+    const targetAllowed = permission.targetIds.has(request.target.targetId) || implicitTaskTarget;
+    const siteAllowed = this.isSiteAllowedForSend(permission, request.target, implicitTaskTarget);
     if (!targetAllowed || !siteAllowed) {
       if (!request.target.openedByTask && !this.approvedTargetIds.has(request.target.targetId)) {
         return { kind: "require_send_permission", reason: "unrelated_existing_screen" };
       }
-      if (!siteAllowed) {
-        return { kind: "require_send_permission", reason: "different_site" };
+      if (!targetAllowed) {
+        return { kind: "require_send_permission", reason: "target_not_selected" };
       }
-      return { kind: "require_send_permission", reason: "target_not_selected" };
+      return { kind: "require_send_permission", reason: "different_site" };
     }
     return { kind: "allow" };
   }
@@ -248,9 +267,6 @@ export class ApprovalController {
     const rejection = this.rejectionFor(input.source);
     if (rejection !== null) {
       return { kind: "rejected", reason: rejection };
-    }
-    if (input.draft) {
-      return { kind: "rejected", reason: "draft_request_cannot_send" };
     }
     const sessionId = this.sessionId;
     if (sessionId === null) {
@@ -262,13 +278,22 @@ export class ApprovalController {
       current.sessionId !== sessionId ||
       !sameDestination(current.destination, input.destination)
     ) {
+      const targetIds = new Set([input.target.targetId]);
+      const sites = new Set<string>();
+      if (input.target.kind === "tab") {
+        sites.add(input.target.site);
+      }
       this.sendPermission = {
         sessionId,
         destination: copyDestination(input.destination),
-        targetIds: new Set([input.target.targetId]),
+        targetIds,
+        sites,
       };
     } else {
       current.targetIds.add(input.target.targetId);
+      if (input.target.kind === "tab") {
+        current.sites.add(input.target.site);
+      }
     }
     this.approveTarget(input.target);
     return { kind: "granted" };
@@ -286,6 +311,10 @@ export class ApprovalController {
       sessionId: this.sessionId,
       destination: copyDestination(image.destination),
     });
+  }
+
+  isTrackedImage(imageId: string): boolean {
+    return this.images.has(imageId);
   }
 
   evaluateImageResend(input: {
@@ -311,7 +340,22 @@ export class ApprovalController {
     if (provenance.destination.modelId !== input.destination.modelId) {
       return { kind: "require_send_permission", reason: "destination_changed" };
     }
+    const permission = this.sendPermission;
+    if (permission === null || permission.sessionId !== this.sessionId) {
+      return { kind: "require_send_permission", reason: "initial_permission_required" };
+    }
+    if (!sameDestination(permission.destination, input.destination)) {
+      return { kind: "require_send_permission", reason: "destination_changed" };
+    }
     return { kind: "allow" };
+  }
+
+  private clearGrants(): void {
+    this.sendPermission = null;
+    this.approvedTargetIds.clear();
+    this.approvedTargetSites.clear();
+    this.operationGrants.clear();
+    this.images.clear();
   }
 
   private rejectionFor(source: ApprovalSource): ApprovalRejectionReason | null {
@@ -332,23 +376,29 @@ export class ApprovalController {
     if (!this.approvedTargetIds.has(target.targetId)) {
       return true;
     }
-    return target.site !== undefined && !this.approvedSites.has(target.site);
+    if (target.kind !== "tab") {
+      return false;
+    }
+    return !this.approvedTargetSites.get(target.targetId)?.has(target.site);
   }
 
-  private isSiteAllowedForSend(target: TargetDescriptor): boolean {
-    if (target.site === undefined) {
+  private isSiteAllowedForSend(
+    permission: SendPermissionState,
+    target: TargetDescriptor,
+    implicitTaskTarget: boolean,
+  ): boolean {
+    if (target.kind !== "tab") {
       return true;
     }
-    if (this.approvedSites.has(target.site)) {
-      return true;
-    }
-    return this.mode === "full" && target.openedByTask;
+    return permission.sites.has(target.site) || implicitTaskTarget;
   }
 
   private approveTarget(target: TargetDescriptor): void {
     this.approvedTargetIds.add(target.targetId);
-    if (target.site !== undefined) {
-      this.approvedSites.add(target.site);
+    if (target.kind === "tab") {
+      const sites = this.approvedTargetSites.get(target.targetId) ?? new Set<string>();
+      sites.add(target.site);
+      this.approvedTargetSites.set(target.targetId, sites);
     }
   }
 }

@@ -1,8 +1,21 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type Static, type TSchema, Type } from "typebox";
+import { stripDisallowedImages } from "../approval/context";
 import { ApprovalController } from "../approval/controller";
-import type { ApprovalMode, SendDestination } from "../approval/types";
+import {
+  type ApprovalPromptUi,
+  promptModeChange,
+  promptModeSelect,
+  promptOperationApproval,
+  promptSendPermission,
+} from "../approval/prompt";
+import type {
+  ApprovalMode,
+  OperationRequest,
+  SendDestination,
+  TargetDescriptor,
+} from "../approval/types";
 import type { ListWindowsData, ObservationData, UiElement } from "../ipc/protocol";
 import { IpcError, IpcSession } from "../ipc/session";
 import {
@@ -64,6 +77,14 @@ function parseTargetHwnd(targetId: string): number | undefined {
   return Number.isSafeInteger(hwnd) && hwnd > 0 ? hwnd : undefined;
 }
 
+function imageHash(data: string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function windowTargetDescriptor(targetId: string): TargetDescriptor {
+  return { kind: "window", targetId, openedByTask: false };
+}
+
 function formatWindowLine(window: ListWindowsData["windows"][number]): string {
   return `${window.target_id} pid=${window.pid} "${window.title}" ${window.bounds.width}x${window.bounds.height}@${window.bounds.x},${window.bounds.y} scale=${window.scale_percent}%`;
 }
@@ -118,6 +139,7 @@ export class SkydiveRuntime implements DesktopToolRuntime {
   private readonly targetVersions = new Map<string, number>();
   private lastObservation: ObservationData | null = null;
   private destination: SendDestination | null = null;
+  private approvalPrompt: ApprovalPromptUi | null = null;
   readonly approvals = new ApprovalController();
 
   constructor(private notify: Notify = () => {}) {}
@@ -128,6 +150,10 @@ export class SkydiveRuntime implements DesktopToolRuntime {
 
   setDestination(destination: SendDestination | null): void {
     this.destination = destination;
+  }
+
+  setApprovalPrompt(prompt: ApprovalPromptUi | null): void {
+    this.approvalPrompt = prompt;
   }
 
   status(): SkydiveStatus {
@@ -217,7 +243,14 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     const previousVersion = this.targetVersions.get(targetId) ?? 0;
     const targetVersion = previousVersion + 1;
     const observationId = randomUUID();
-    if (session.currentTarget.targetId !== targetId) {
+    if (
+      session.currentTarget.targetId !== targetId &&
+      session.currentTarget.targetId.startsWith("window:")
+    ) {
+      const approved = await this.requestTargetApproval(windowTargetDescriptor(targetId));
+      if (!approved) {
+        throw new IpcError("target_mismatch", "target change was not approved");
+      }
       session.advancePermissionGeneration();
     }
     session.updateTarget({ targetId, targetVersion, observationId });
@@ -232,6 +265,12 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     }
     this.targetVersions.set(targetId, targetVersion);
     this.lastObservation = result.data;
+    if (result.data.image?.data_base64 !== undefined && this.destination !== null) {
+      this.approvals.registerCapturedImage({
+        imageId: imageHash(result.data.image.data_base64),
+        destination: this.destination,
+      });
+    }
     return result.data;
   }
 
@@ -431,6 +470,111 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     return session;
   }
 
+  resetApprovalForSessionChange(): void {
+    this.approvals.resetForSessionChange();
+    this.lastObservation = null;
+    this.targetVersions.clear();
+  }
+
+  filterContextMessages<T extends object>(
+    messages: readonly T[],
+  ): { readonly messages: readonly T[] } | undefined {
+    const destination = this.destination;
+    const changed = stripDisallowedImages(messages, (data) => {
+      const imageId = imageHash(data);
+      if (destination === null) {
+        return this.approvals.isTrackedImage(imageId);
+      }
+      const decision = this.approvals.evaluateImageResend({ imageId, destination });
+      if (decision.kind === "allow") {
+        return false;
+      }
+      if (decision.kind === "deny" && decision.reason === "unknown_image") {
+        return false;
+      }
+      return true;
+    });
+    return changed ? { messages } : undefined;
+  }
+
+  async reportMode(args: readonly string[]): Promise<void> {
+    if (this.approvalPrompt === null) {
+      this.notify({ message: "Skydive approval UI is not available", level: "warning" });
+      return;
+    }
+    const requested = args[0];
+    const outcome =
+      requested === "final" || requested === "full"
+        ? await promptModeChange(this.approvalPrompt, this.approvals, requested)
+        : await promptModeSelect(this.approvalPrompt, this.approvals);
+    if (outcome.kind === "granted") {
+      this.notify({
+        message: `Skydive approval mode: ${this.approvals.currentMode}`,
+        level: "info",
+      });
+    } else {
+      this.notify({
+        message: `Skydive approval mode change rejected: ${outcome.reason}`,
+        level: "warning",
+      });
+    }
+  }
+
+  async reportApproveSend(): Promise<void> {
+    if (this.approvalPrompt === null) {
+      this.notify({ message: "Skydive approval UI is not available", level: "warning" });
+      return;
+    }
+    if (this.destination === null) {
+      this.notify({ message: "Skydive send destination is not available", level: "warning" });
+      return;
+    }
+    const observation = this.lastObservation;
+    if (observation === null) {
+      this.notify({ message: "Skydive has no current observation", level: "warning" });
+      return;
+    }
+    const target = windowTargetDescriptor(observation.target_id);
+    const outcome = await promptSendPermission(this.approvalPrompt, this.approvals, {
+      destination: this.destination,
+      target,
+    });
+    if (outcome.kind === "granted") {
+      this.notify({
+        message: `Skydive send permission granted for ${target.targetId} to ${this.destination.providerId}/${this.destination.modelId}`,
+        level: "info",
+      });
+    } else {
+      this.notify({
+        message: `Skydive send permission rejected: ${outcome.reason}`,
+        level: "warning",
+      });
+    }
+  }
+
+  private async requestTargetApproval(target: TargetDescriptor): Promise<boolean> {
+    const request: OperationRequest = {
+      kind: "normal",
+      target,
+      origin: "user",
+      withinRequestScope: true,
+      draft: false,
+      guidanceOnly: false,
+    };
+    const decision = this.approvals.evaluateOperation(request);
+    if (decision.kind === "allow") {
+      return true;
+    }
+    if (decision.kind !== "require_reconfirmation") {
+      return false;
+    }
+    if (this.approvalPrompt === null) {
+      return false;
+    }
+    const outcome = await promptOperationApproval(this.approvalPrompt, this.approvals, request);
+    return outcome.kind === "granted";
+  }
+
   private async performStop(): Promise<void> {
     const session = this.session;
     if (session !== null && session.state === "ready") {
@@ -491,6 +635,12 @@ export async function handleSkydiveCommand(args: string, runtime: SkydiveRuntime
       return;
     case "guide":
       await runtime.reportGuide(rest);
+      return;
+    case "mode":
+      await runtime.reportMode(rest);
+      return;
+    case "send":
+      await runtime.reportApproveSend();
       return;
     case "settings":
       runtime.settings();
@@ -650,9 +800,18 @@ export function createDesktopToolSpecs(runtime: DesktopToolRuntime) {
   return { windows, observe, showHud, clearHud };
 }
 
+export interface DesktopToolContextLike {
+  ui: {
+    confirm(title: string, message: string): Promise<boolean>;
+    select(title: string, options: string[]): Promise<string | undefined>;
+  };
+  model?: { readonly provider: string; readonly id: string } | undefined;
+}
+
 function registerToolSpec<TParams extends TSchema>(
   pi: DesktopToolRegistrar,
   spec: DesktopToolSpec<TParams>,
+  onContext?: (ctx: DesktopToolContextLike) => void,
 ): void {
   pi.registerTool<TParams, Record<string, unknown>>({
     name: spec.name,
@@ -662,16 +821,21 @@ function registerToolSpec<TParams extends TSchema>(
     parameters: spec.parameters,
     executionMode: "sequential",
     defaultActive: false,
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      onContext?.(ctx);
       return spec.run(params);
     },
   });
 }
 
-export function registerDesktopTools(pi: DesktopToolRegistrar, runtime: DesktopToolRuntime): void {
+export function registerDesktopTools(
+  pi: DesktopToolRegistrar,
+  runtime: DesktopToolRuntime,
+  onContext?: (ctx: DesktopToolContextLike) => void,
+): void {
   const specs = createDesktopToolSpecs(runtime);
-  registerToolSpec(pi, specs.windows);
-  registerToolSpec(pi, specs.observe);
-  registerToolSpec(pi, specs.showHud);
-  registerToolSpec(pi, specs.clearHud);
+  registerToolSpec(pi, specs.windows, onContext);
+  registerToolSpec(pi, specs.observe, onContext);
+  registerToolSpec(pi, specs.showHud, onContext);
+  registerToolSpec(pi, specs.clearHud, onContext);
 }
