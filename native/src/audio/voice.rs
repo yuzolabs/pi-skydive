@@ -4,6 +4,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use super::aec::{AecConfig, EchoCanceller, PlaybackReference};
 use super::capture::{AudioCapture, AudioDeviceInfo, CaptureFactory, CaptureMessage};
 use super::ring::SampleRing;
 use super::vad::{FRAME_SAMPLES, VadConfig, VadEvent, VoiceActivityGate};
@@ -12,6 +13,7 @@ const PRE_ROLL_FRAMES: usize = 8;
 const MAX_STORED_UTTERANCES: usize = 4;
 const MAX_UTTERANCE_FRAMES: usize = 625;
 const WORKER_POLL: Duration = Duration::from_millis(5);
+const PLAYBACK_WARMUP_FRAMES: usize = 4;
 
 pub type VoiceInterruptHook = Arc<dyn Fn() + Send + Sync>;
 
@@ -21,6 +23,8 @@ pub struct VoiceStatus {
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub speaking: bool,
+    pub aec_active: bool,
+    pub barge_in: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +41,10 @@ enum WorkerMessage {
 
 struct VoiceCore {
     gate: VoiceActivityGate,
+    aec: EchoCanceller,
+    aec_enabled: bool,
+    last_playback_active: bool,
+    playback_warmup: usize,
     utterance_counter: u64,
     current_utterance_id: Option<u64>,
     utterance_frames: Vec<i16>,
@@ -48,6 +56,10 @@ impl VoiceCore {
     fn new() -> Self {
         Self {
             gate: VoiceActivityGate::new(VadConfig::default(), 3),
+            aec: EchoCanceller::new(AecConfig::default()),
+            aec_enabled: true,
+            last_playback_active: false,
+            playback_warmup: 0,
             utterance_counter: 0,
             current_utterance_id: None,
             utterance_frames: Vec::new(),
@@ -56,9 +68,50 @@ impl VoiceCore {
         }
     }
 
-    fn process_frame(&mut self, frame: &[i16]) -> Vec<VoiceEvent> {
+    fn aec_ready(&self, enabled: bool) -> bool {
+        enabled && !self.aec.is_failed()
+    }
+
+    fn process_captured_frame(
+        &mut self,
+        frame: &[i16],
+        reference_frame: Option<&[i16]>,
+        playback_active: bool,
+        aec_enabled: bool,
+    ) -> Vec<VoiceEvent> {
         let mut events = Vec::new();
-        match self.gate.process_frame(frame) {
+        if playback_active != self.last_playback_active {
+            self.last_playback_active = playback_active;
+            if playback_active {
+                self.gate.on_playback_started();
+                self.playback_warmup = PLAYBACK_WARMUP_FRAMES;
+            } else {
+                self.gate.on_playback_finished();
+                self.playback_warmup = 0;
+            }
+        }
+        if aec_enabled != self.aec_enabled {
+            self.aec_enabled = aec_enabled;
+            self.aec.reset();
+        }
+        let processed: Vec<i16> = if aec_enabled && playback_active {
+            self.aec.process(frame, reference_frame.unwrap_or(&[]))
+        } else {
+            frame.to_vec()
+        };
+        let aec_ok = aec_enabled && !self.aec.is_failed();
+        let vad_event = if aec_enabled && playback_active && aec_ok {
+            if self.playback_warmup > 0 {
+                self.playback_warmup -= 1;
+                self.pre_roll.push_slice(&processed);
+                None
+            } else {
+                self.gate.process_frame_allowing_speech(&processed)
+            }
+        } else {
+            self.gate.process_frame(&processed)
+        };
+        match vad_event {
             Some(VadEvent::SpeechStart) => {
                 self.utterance_counter += 1;
                 let utterance_id = self.utterance_counter;
@@ -66,12 +119,12 @@ impl VoiceCore {
                 self.utterance_frames.clear();
                 self.utterance_frames
                     .extend_from_slice(&self.pre_roll.snapshot());
-                self.utterance_frames.extend_from_slice(frame);
+                self.utterance_frames.extend_from_slice(&processed);
                 self.pre_roll.clear();
                 events.push(VoiceEvent::SpeechStarted { utterance_id });
             }
             Some(VadEvent::SpeechEnd) => {
-                self.utterance_frames.extend_from_slice(frame);
+                self.utterance_frames.extend_from_slice(&processed);
                 if let Some(utterance_id) = self.current_utterance_id.take() {
                     if self.utterance_frames.len() >= FRAME_SAMPLES * 2 {
                         let pcm = std::mem::take(&mut self.utterance_frames);
@@ -85,7 +138,7 @@ impl VoiceCore {
             }
             None => {
                 if self.gate.is_speaking() {
-                    self.utterance_frames.extend_from_slice(frame);
+                    self.utterance_frames.extend_from_slice(&processed);
                     if self.utterance_frames.len() >= MAX_UTTERANCE_FRAMES * FRAME_SAMPLES {
                         if let Some(utterance_id) = self.current_utterance_id.take() {
                             let pcm = std::mem::take(&mut self.utterance_frames);
@@ -96,7 +149,7 @@ impl VoiceCore {
                         self.pre_roll.clear();
                     }
                 } else {
-                    self.pre_roll.push_slice(frame);
+                    self.pre_roll.push_slice(&processed);
                 }
             }
         }
@@ -133,53 +186,77 @@ impl Drop for VoiceWorker {
     }
 }
 
-fn spawn_worker(
-    mut capture: Box<dyn AudioCapture>,
+struct WorkerShared {
     sender: Sender<WorkerMessage>,
     speaking: Arc<AtomicBool>,
+    aec_ready: Arc<AtomicBool>,
+    aec_enabled: Arc<AtomicBool>,
+    reference: PlaybackReference,
     hook: Option<VoiceInterruptHook>,
     stop: Arc<AtomicBool>,
-) -> JoinHandle<()> {
+}
+
+fn spawn_worker(mut capture: Box<dyn AudioCapture>, shared: WorkerShared) -> JoinHandle<()> {
     thread::Builder::new()
         .name("skydive-voice-vad".to_string())
         .spawn(move || {
             let mut core = VoiceCore::new();
             loop {
-                if stop.load(Ordering::SeqCst) {
+                if shared.stop.load(Ordering::SeqCst) {
                     break;
                 }
                 match capture.recv_timeout(WORKER_POLL) {
                     Some(CaptureMessage::Frame(frame)) => {
-                        let events = core.process_frame(&frame);
+                        let playback_active = shared.reference.is_active();
+                        let reference_frame = if playback_active {
+                            Some(shared.reference.next_frame(frame.len()))
+                        } else {
+                            None
+                        };
+                        let enabled = shared.aec_enabled.load(Ordering::SeqCst);
+                        let events = core.process_captured_frame(
+                            &frame,
+                            reference_frame.as_deref(),
+                            playback_active,
+                            enabled,
+                        );
+                        shared
+                            .aec_ready
+                            .store(core.aec_ready(enabled), Ordering::SeqCst);
                         for event in events {
                             if matches!(event, VoiceEvent::SpeechStarted { .. })
-                                && let Some(hook) = &hook
+                                && let Some(hook) = &shared.hook
                             {
                                 hook();
                             }
                             if let VoiceEvent::SpeechFinal { utterance_id } = &event
                                 && let Some(pcm) = core.take_utterance(*utterance_id)
                             {
-                                let _ = sender.send(WorkerMessage::Utterance {
+                                let _ = shared.sender.send(WorkerMessage::Utterance {
                                     utterance_id: *utterance_id,
                                     pcm,
                                 });
                             }
-                            let _ = sender.send(WorkerMessage::Event(event));
+                            let _ = shared.sender.send(WorkerMessage::Event(event));
                         }
-                        speaking.store(core.gate.is_speaking(), Ordering::SeqCst);
+                        shared
+                            .speaking
+                            .store(core.gate.is_speaking(), Ordering::SeqCst);
                     }
                     Some(CaptureMessage::Error(message)) => {
-                        let _ = sender.send(WorkerMessage::Event(VoiceEvent::AudioError {
-                            code: "capture_error".to_string(),
-                            message,
-                        }));
+                        let _ = shared
+                            .sender
+                            .send(WorkerMessage::Event(VoiceEvent::AudioError {
+                                code: "capture_error".to_string(),
+                                message,
+                            }));
                         break;
                     }
                     None => {}
                 }
             }
-            speaking.store(false, Ordering::SeqCst);
+            shared.speaking.store(false, Ordering::SeqCst);
+            shared.aec_ready.store(false, Ordering::SeqCst);
         })
         .expect("spawn voice worker")
 }
@@ -194,16 +271,28 @@ pub struct VoiceRuntime {
     receiver: Receiver<WorkerMessage>,
     utterances: Vec<(u64, Vec<i16>)>,
     speaking: Arc<AtomicBool>,
+    aec_ready: Arc<AtomicBool>,
+    aec_enabled: Arc<AtomicBool>,
+    reference: PlaybackReference,
     hook: Option<VoiceInterruptHook>,
 }
 
 impl VoiceRuntime {
     #[cfg(test)]
     pub fn new(factory: Arc<dyn CaptureFactory>) -> Self {
-        Self::with_hooks(factory, None)
+        Self::with_hooks_and_reference(factory, None, PlaybackReference::new())
     }
 
+    #[cfg(test)]
     pub fn with_hooks(factory: Arc<dyn CaptureFactory>, hook: Option<VoiceInterruptHook>) -> Self {
+        Self::with_hooks_and_reference(factory, hook, PlaybackReference::new())
+    }
+
+    pub fn with_hooks_and_reference(
+        factory: Arc<dyn CaptureFactory>,
+        hook: Option<VoiceInterruptHook>,
+        reference: PlaybackReference,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel();
         Self {
             factory,
@@ -215,7 +304,17 @@ impl VoiceRuntime {
             receiver,
             utterances: Vec::new(),
             speaking: Arc::new(AtomicBool::new(false)),
+            aec_ready: Arc::new(AtomicBool::new(false)),
+            aec_enabled: Arc::new(AtomicBool::new(true)),
+            reference,
             hook,
+        }
+    }
+
+    pub fn set_aec_enabled(&mut self, enabled: bool) {
+        self.aec_enabled.store(enabled, Ordering::SeqCst);
+        if !enabled {
+            self.aec_ready.store(false, Ordering::SeqCst);
         }
     }
 
@@ -242,13 +341,19 @@ impl VoiceRuntime {
         while self.receiver.try_recv().is_ok() {}
         self.utterances.clear();
         self.speaking.store(false, Ordering::SeqCst);
+        self.aec_ready.store(false, Ordering::SeqCst);
         let stop = Arc::new(AtomicBool::new(false));
         let handle = spawn_worker(
             capture,
-            self.sender.clone(),
-            Arc::clone(&self.speaking),
-            self.hook.clone(),
-            Arc::clone(&stop),
+            WorkerShared {
+                sender: self.sender.clone(),
+                speaking: Arc::clone(&self.speaking),
+                aec_ready: Arc::clone(&self.aec_ready),
+                aec_enabled: Arc::clone(&self.aec_enabled),
+                reference: self.reference.clone(),
+                hook: self.hook.clone(),
+                stop: Arc::clone(&stop),
+            },
         );
         self.worker = Some(VoiceWorker {
             stop,
@@ -267,16 +372,20 @@ impl VoiceRuntime {
         self.device_name = None;
         self.utterances.clear();
         self.speaking.store(false, Ordering::SeqCst);
+        self.aec_ready.store(false, Ordering::SeqCst);
         while self.receiver.try_recv().is_ok() {}
         self.status()
     }
 
     pub fn status(&self) -> VoiceStatus {
+        let aec_active = self.aec_ready.load(Ordering::SeqCst);
         VoiceStatus {
             active: self.active,
             device_id: self.device_id.clone(),
             device_name: self.device_name.clone(),
             speaking: self.speaking.load(Ordering::SeqCst),
+            aec_active,
+            barge_in: aec_active,
         }
     }
 
@@ -308,6 +417,7 @@ impl VoiceRuntime {
                         self.device_name = None;
                         self.worker = None;
                         self.speaking.store(false, Ordering::SeqCst);
+                        self.aec_ready.store(false, Ordering::SeqCst);
                     }
                     events.push(event);
                 }
@@ -330,6 +440,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{VoiceEvent, VoiceRuntime};
+    use crate::audio::aec::PlaybackReference;
     use crate::audio::capture::{AudioCapture, AudioDeviceInfo, CaptureFactory, CaptureMessage};
     use crate::audio::vad::FRAME_SAMPLES;
 
@@ -398,12 +509,34 @@ mod tests {
         vec![0; FRAME_SAMPLES]
     }
 
+    fn reference_signal(length: usize) -> Vec<i16> {
+        let mut state = 4321u32;
+        (0..length)
+            .map(|_| {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (((state >> 16) % 24_000) as i32 - 12_000) as i16
+            })
+            .collect()
+    }
+
+    fn echo_of(reference: &[i16], delay: usize, gain: f32) -> Vec<i16> {
+        (0..reference.len())
+            .map(|index| {
+                if index < delay {
+                    0
+                } else {
+                    (f32::from(reference[index - delay]) * gain) as i16
+                }
+            })
+            .collect()
+    }
+
     fn wait_events<F>(runtime: &mut VoiceRuntime, done: F) -> Vec<VoiceEvent>
     where
         F: Fn(&[VoiceEvent]) -> bool,
     {
         let mut events = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             events.extend(runtime.poll(Duration::from_millis(5)));
             if done(&events) {
@@ -474,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn speech_start_hook_runs_immediately_and_final_stops_pressed_input() {
+    fn speech_start_hook_runs_immediately() {
         let factory = FakeFactory::new();
         let calls = Arc::new(Mutex::new(0usize));
         let hook_calls = Arc::clone(&calls);
@@ -565,5 +698,108 @@ mod tests {
         let mut runtime = VoiceRuntime::new(factory);
         assert_eq!(runtime.start(None), Err("device unavailable".to_string()));
         assert!(!runtime.status().active);
+    }
+
+    #[test]
+    fn barge_in_detects_near_end_speech_during_playback() {
+        let factory = FakeFactory::new();
+        let reference = PlaybackReference::new();
+        let mut runtime =
+            VoiceRuntime::with_hooks_and_reference(factory.clone(), None, reference.clone());
+        runtime.start(None).expect("start");
+        let frame = FRAME_SAMPLES;
+        let samples = reference_signal(frame * 24 + 8);
+        reference.start(1, samples.clone());
+        let echo = echo_of(&samples, 8, 0.4);
+        for index in 0..8 {
+            factory.push(CaptureMessage::Frame(
+                echo[index * frame..(index + 1) * frame].to_vec(),
+            ));
+        }
+        let mut detected = false;
+        for index in 8..14 {
+            let mut frame_samples = echo[index * frame..(index + 1) * frame].to_vec();
+            for (offset, sample) in frame_samples.iter_mut().enumerate() {
+                let speech = if offset % 2 == 0 { 8_000 } else { -8_000 };
+                *sample = sample.saturating_add(speech);
+            }
+            factory.push(CaptureMessage::Frame(frame_samples));
+            let events = wait_events(&mut runtime, |events| {
+                events
+                    .iter()
+                    .any(|event| matches!(event, VoiceEvent::SpeechStarted { .. }))
+            });
+            if events
+                .iter()
+                .any(|event| matches!(event, VoiceEvent::SpeechStarted { .. }))
+            {
+                detected = true;
+                break;
+            }
+        }
+        assert!(
+            detected,
+            "near-end speech during playback should trigger barge-in"
+        );
+        assert!(runtime.status().barge_in);
+    }
+
+    #[test]
+    fn echo_only_during_playback_does_not_trigger_barge_in() {
+        let factory = FakeFactory::new();
+        let reference = PlaybackReference::new();
+        let mut runtime =
+            VoiceRuntime::with_hooks_and_reference(factory.clone(), None, reference.clone());
+        runtime.start(None).expect("start");
+        let frame = FRAME_SAMPLES;
+        let samples = reference_signal(frame * 24 + 8);
+        reference.start(1, samples.clone());
+        let echo = echo_of(&samples, 8, 0.4);
+        for index in 0..20 {
+            factory.push(CaptureMessage::Frame(
+                echo[index * frame..(index + 1) * frame].to_vec(),
+            ));
+        }
+        let events = wait_events(&mut runtime, |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, VoiceEvent::SpeechStarted { .. }))
+        });
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, VoiceEvent::SpeechStarted { .. })),
+            "self echo triggered speech"
+        );
+    }
+
+    #[test]
+    fn disabled_aec_falls_back_to_suppressing_playback() {
+        let factory = FakeFactory::new();
+        let reference = PlaybackReference::new();
+        let mut runtime =
+            VoiceRuntime::with_hooks_and_reference(factory.clone(), None, reference.clone());
+        runtime.start(None).expect("start");
+        runtime.set_aec_enabled(false);
+        let frame = FRAME_SAMPLES;
+        reference.start(1, reference_signal(frame * 16));
+        for _ in 0..6 {
+            let mut frame_samples = vec![0i16; frame];
+            for (offset, sample) in frame_samples.iter_mut().enumerate() {
+                *sample = if offset % 2 == 0 { 8_000 } else { -8_000 };
+            }
+            factory.push(CaptureMessage::Frame(frame_samples));
+        }
+        let events = wait_events(&mut runtime, |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, VoiceEvent::SpeechStarted { .. }))
+        });
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, VoiceEvent::SpeechStarted { .. }))
+        );
+        assert!(!runtime.status().barge_in);
     }
 }

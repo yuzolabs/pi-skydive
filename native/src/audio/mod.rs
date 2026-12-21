@@ -2,6 +2,7 @@
 #[allow(dead_code)]
 pub mod pipeline;
 
+pub mod aec;
 pub mod capture;
 pub mod playback;
 pub mod resample;
