@@ -205,6 +205,9 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     const previousVersion = this.targetVersions.get(targetId) ?? 0;
     const targetVersion = previousVersion + 1;
     const observationId = randomUUID();
+    if (session.currentTarget.targetId !== targetId) {
+      session.advancePermissionGeneration();
+    }
     session.updateTarget({ targetId, targetVersion, observationId });
     this.lastObservation = null;
     const params: Record<string, unknown> = { include_image: options.includeImage ?? false };
