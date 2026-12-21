@@ -244,3 +244,144 @@ describe("IpcSession stop handling", () => {
     });
   });
 });
+
+describe("IpcSession observation responses", () => {
+  const windowInfo = {
+    target_id: "window:10",
+    hwnd: 10,
+    pid: 20,
+    title: "Test window",
+    bounds: { x: 0, y: 0, width: 400, height: 300 },
+    logical_bounds: { x: 0, y: 0, width: 400, height: 300 },
+    dpi: 96,
+    scale_percent: 100,
+    visible: true,
+    minimized: false,
+  };
+  const observation = {
+    observation_id: "obs-1",
+    target_id: "window:10",
+    target_version: 1,
+    captured_at_ms: 1700000000000,
+    uia_source: "cua-driver",
+    window: windowInfo,
+    elements: [
+      {
+        element_id: "s00000001:2",
+        role: "button",
+        name: "保存",
+        bounds: { x: 10, y: 10, width: 80, height: 30 },
+        enabled: true,
+        actionable: true,
+      },
+    ],
+  };
+
+  test("forwards command params and returns validated list_windows data", async () => {
+    const peer = createPeer();
+    const session = createSession(peer);
+    await session.connect();
+    peer.onCommand = (message) => {
+      if (message.kind !== "list_windows") {
+        return false;
+      }
+      peer.respond({
+        type: "response",
+        command_id: message.command_id,
+        status: "ok",
+        data: { windows: [windowInfo], displays: [] },
+      });
+      return true;
+    };
+    const result = await session.sendCommand({
+      commandId: "cmd-1",
+      kind: "list_windows",
+      params: { include_image: false },
+    });
+    expect(peer.received[1]).toMatchObject({
+      kind: "list_windows",
+      params: { include_image: false },
+    });
+    expect(result.kind).toBe("list_windows");
+    if (result.kind === "list_windows") {
+      expect(result.data.windows).toHaveLength(1);
+    }
+  });
+
+  test("returns typed observation data for observe", async () => {
+    const peer = createPeer();
+    const session = createSession(peer);
+    await session.connect();
+    peer.onCommand = (message) => {
+      if (message.kind !== "observe") {
+        return false;
+      }
+      peer.respond({
+        type: "response",
+        command_id: message.command_id,
+        status: "ok",
+        data: observation,
+      });
+      return true;
+    };
+    const result = await session.sendCommand({
+      commandId: "cmd-1",
+      kind: "observe",
+      params: { hwnd: 10, include_image: false },
+    });
+    expect(peer.received[1]).toMatchObject({
+      params: { hwnd: 10, include_image: false },
+    });
+    expect(result.kind).toBe("observe");
+    if (result.kind === "observe") {
+      expect(result.data.elements[0]?.name).toBe("保存");
+      expect(result.data.uia_source).toBe("cua-driver");
+    }
+  });
+
+  test("rejects response data that does not match the command schema", async () => {
+    const peer = createPeer();
+    const session = createSession(peer);
+    await session.connect();
+    peer.onCommand = (message) => {
+      if (message.kind !== "observe") {
+        return false;
+      }
+      peer.respond({
+        type: "response",
+        command_id: message.command_id,
+        status: "ok",
+        data: { observation_id: "obs-1" },
+      });
+      return true;
+    };
+    await expect(
+      session.sendCommand({ commandId: "cmd-1", kind: "observe" }),
+    ).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+    expect(session.collectedProtocolErrors).toHaveLength(1);
+  });
+
+  test("resolves show_hud without data", async () => {
+    const peer = createPeer();
+    const session = createSession(peer);
+    await session.connect();
+    peer.onCommand = (message) => {
+      if (message.kind !== "show_hud") {
+        return false;
+      }
+      peer.respond({ type: "response", command_id: message.command_id, status: "ok" });
+      return true;
+    };
+    const result = await session.sendCommand({
+      commandId: "cmd-1",
+      kind: "show_hud",
+      params: { selector: "保存", label: "保存ボタンはここです" },
+    });
+    expect(result).toEqual({ commandId: "cmd-1", status: "ok", kind: "show_hud" });
+    expect(peer.received[1]).toMatchObject({
+      params: { selector: "保存", label: "保存ボタンはここです" },
+    });
+  });
+});

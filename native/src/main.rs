@@ -1,10 +1,14 @@
 mod audio;
+mod desktop;
+mod hud;
 mod ipc;
+mod uia;
 
 const PACKAGE_NAME: &str = "pi-skydive-native";
 
 fn main() {
     let _ = PACKAGE_NAME;
+    desktop::init_process_dpi_awareness();
     if let Err(error) = ipc::run_stdio() {
         eprintln!("pi-skydive-native ipc error: {error}");
         std::process::exit(1);

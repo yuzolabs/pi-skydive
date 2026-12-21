@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum JsonValue {
     String(String),
     Integer(i64),
+    Float(f64),
     Bool(bool),
     Null,
+    Array(Vec<JsonValue>),
+    Object(JsonObject),
 }
 
 pub type JsonObject = BTreeMap<String, JsonValue>;
@@ -92,9 +95,37 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_array(&mut self) -> Result<Vec<JsonValue>, JsonError> {
+        self.skip_whitespace();
+        self.expect(b'[')?;
+        let mut values = Vec::new();
+        self.skip_whitespace();
+        if self.peek() == Some(b']') {
+            self.position += 1;
+            return Ok(values);
+        }
+        loop {
+            self.skip_whitespace();
+            values.push(self.parse_value()?);
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => {
+                    self.position += 1;
+                }
+                Some(b']') => {
+                    self.position += 1;
+                    return Ok(values);
+                }
+                _ => return Err(JsonError("expected ',' or ']'".to_string())),
+            }
+        }
+    }
+
     fn parse_value(&mut self) -> Result<JsonValue, JsonError> {
         match self.peek() {
             Some(b'"') => Ok(JsonValue::String(self.parse_string()?)),
+            Some(b'{') => Ok(JsonValue::Object(self.parse_object()?)),
+            Some(b'[') => Ok(JsonValue::Array(self.parse_array()?)),
             Some(b't') => {
                 self.consume_literal("true")?;
                 Ok(JsonValue::Bool(true))
@@ -107,9 +138,7 @@ impl<'a> Parser<'a> {
                 self.consume_literal("null")?;
                 Ok(JsonValue::Null)
             }
-            Some(byte) if byte == b'-' || byte.is_ascii_digit() => {
-                Ok(JsonValue::Integer(self.parse_integer()?))
-            }
+            Some(byte) if byte == b'-' || byte.is_ascii_digit() => self.parse_number(),
             _ => Err(JsonError("unsupported JSON value".to_string())),
         }
     }
@@ -123,11 +152,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_integer(&mut self) -> Result<i64, JsonError> {
+    fn parse_number(&mut self) -> Result<JsonValue, JsonError> {
         let start = self.position;
         if self.peek() == Some(b'-') {
             self.position += 1;
         }
+        let digits_start = self.position;
         while let Some(byte) = self.peek() {
             if byte.is_ascii_digit() {
                 self.position += 1;
@@ -135,10 +165,54 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        if self.position == digits_start {
+            return Err(JsonError("invalid number".to_string()));
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.position += 1;
+            let fraction_start = self.position;
+            while let Some(byte) = self.peek() {
+                if byte.is_ascii_digit() {
+                    self.position += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.position == fraction_start {
+                return Err(JsonError("invalid number fraction".to_string()));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.position += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.position += 1;
+            }
+            let exponent_start = self.position;
+            while let Some(byte) = self.peek() {
+                if byte.is_ascii_digit() {
+                    self.position += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.position == exponent_start {
+                return Err(JsonError("invalid number exponent".to_string()));
+            }
+        }
         let text = std::str::from_utf8(&self.bytes[start..self.position])
             .map_err(|_| JsonError("invalid number encoding".to_string()))?;
-        text.parse::<i64>()
-            .map_err(|_| JsonError(format!("invalid integer: {text}")))
+        if is_float {
+            text.parse::<f64>()
+                .map(JsonValue::Float)
+                .map_err(|_| JsonError(format!("invalid number: {text}")))
+        } else {
+            text.parse::<i64>()
+                .map(JsonValue::Integer)
+                .map_err(|_| JsonError(format!("invalid integer: {text}")))
+        }
     }
 
     fn parse_string(&mut self) -> Result<String, JsonError> {
@@ -164,9 +238,33 @@ impl<'a> Parser<'a> {
                         b't' => output.push('\t'),
                         b'u' => {
                             let code = self.parse_unicode_escape()?;
-                            let character = char::from_u32(u32::from(code))
-                                .ok_or_else(|| JsonError("invalid unicode escape".to_string()))?;
-                            output.push(character);
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.peek() != Some(b'\\') {
+                                    return Err(JsonError("lone high surrogate".to_string()));
+                                }
+                                self.position += 1;
+                                if self.peek() != Some(b'u') {
+                                    return Err(JsonError("missing low surrogate".to_string()));
+                                }
+                                self.position += 1;
+                                let low = self.parse_unicode_escape()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(JsonError("invalid low surrogate".to_string()));
+                                }
+                                let combined = 0x10000
+                                    + ((u32::from(code) - 0xD800) << 10)
+                                    + (u32::from(low) - 0xDC00);
+                                let character = char::from_u32(combined).ok_or_else(|| {
+                                    JsonError("invalid surrogate pair".to_string())
+                                })?;
+                                output.push(character);
+                            } else {
+                                let character =
+                                    char::from_u32(u32::from(code)).ok_or_else(|| {
+                                        JsonError("invalid unicode escape".to_string())
+                                    })?;
+                                output.push(character);
+                            }
                         }
                         _ => return Err(JsonError("unsupported escape sequence".to_string())),
                     }
@@ -233,6 +331,54 @@ pub fn escape_string(value: &str) -> String {
     output
 }
 
+pub fn value_to_json(value: &JsonValue) -> String {
+    match value {
+        JsonValue::String(text) => escape_string(text),
+        JsonValue::Integer(number) => number.to_string(),
+        JsonValue::Float(number) => {
+            if number.is_finite() {
+                number.to_string()
+            } else {
+                "null".to_string()
+            }
+        }
+        JsonValue::Bool(flag) => {
+            if *flag {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        JsonValue::Null => "null".to_string(),
+        JsonValue::Array(values) => {
+            let mut output = String::from("[");
+            for (index, entry) in values.iter().enumerate() {
+                if index > 0 {
+                    output.push(',');
+                }
+                output.push_str(&value_to_json(entry));
+            }
+            output.push(']');
+            output
+        }
+        JsonValue::Object(object) => object_map_to_json(object),
+    }
+}
+
+fn object_map_to_json(object: &JsonObject) -> String {
+    let mut output = String::from("{");
+    for (index, (key, value)) in object.iter().enumerate() {
+        if index > 0 {
+            output.push(',');
+        }
+        output.push_str(&escape_string(key));
+        output.push(':');
+        output.push_str(&value_to_json(value));
+    }
+    output.push('}');
+    output
+}
+
 pub fn object_to_json(entries: &[(&str, JsonValue)]) -> String {
     let mut output = String::from("{");
     for (index, (key, value)) in entries.iter().enumerate() {
@@ -241,12 +387,7 @@ pub fn object_to_json(entries: &[(&str, JsonValue)]) -> String {
         }
         output.push_str(&escape_string(key));
         output.push(':');
-        match value {
-            JsonValue::String(text) => output.push_str(&escape_string(text)),
-            JsonValue::Integer(number) => output.push_str(&number.to_string()),
-            JsonValue::Bool(flag) => output.push_str(if *flag { "true" } else { "false" }),
-            JsonValue::Null => output.push_str("null"),
-        }
+        output.push_str(&value_to_json(value));
     }
     output.push('}');
     output
@@ -271,19 +412,65 @@ mod tests {
     }
 
     #[test]
-    fn rejects_nested_values_and_trailing_input() {
-        assert!(parse_object(r#"{"a":{"b":1}}"#).is_err());
-        assert!(parse_object(r#"{"a":1} extra"#).is_err());
-        assert!(parse_object("not json").is_err());
+    fn parses_nested_objects_arrays_and_numbers() {
+        let parsed =
+            parse_object(r#"{"a":{"b":[1,2.5,true,null,"x"]},"scale":0.5,"neg":-3,"exp":1e2}"#)
+                .expect("parse");
+        let Some(JsonValue::Object(nested)) = parsed.get("a") else {
+            panic!("expected nested object");
+        };
+        assert_eq!(
+            nested.get("b"),
+            Some(&JsonValue::Array(vec![
+                JsonValue::Integer(1),
+                JsonValue::Float(2.5),
+                JsonValue::Bool(true),
+                JsonValue::Null,
+                JsonValue::String("x".to_string()),
+            ]))
+        );
+        assert_eq!(parsed.get("scale"), Some(&JsonValue::Float(0.5)));
+        assert_eq!(parsed.get("neg"), Some(&JsonValue::Integer(-3)));
+        assert_eq!(parsed.get("exp"), Some(&JsonValue::Float(100.0)));
     }
 
     #[test]
-    fn escapes_strings_when_serializing() {
+    fn parses_surrogate_pairs() {
+        let parsed = parse_object(r#"{"emoji":"\ud83d\ude00"}"#).expect("parse");
+        assert_eq!(
+            parsed.get("emoji"),
+            Some(&JsonValue::String("\u{1f600}".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_input_and_invalid_values() {
+        assert!(parse_object(r#"{"a":1} extra"#).is_err());
+        assert!(parse_object("not json").is_err());
+        assert!(parse_object(r#"{"a":}"#).is_err());
+        assert!(parse_object(r#"{"a":[1,]}"#).is_err());
+    }
+
+    #[test]
+    fn escapes_strings_and_nested_values_when_serializing() {
         assert_eq!(escape_string("a\n\"b\""), "\"a\\n\\\"b\\\"\"");
         let json = object_to_json(&[
             ("type", JsonValue::String("response".to_string())),
             ("n", JsonValue::Integer(3)),
+            (
+                "data",
+                JsonValue::Object(BTreeMap::from([
+                    ("flag".to_string(), JsonValue::Bool(true)),
+                    (
+                        "items".to_string(),
+                        JsonValue::Array(vec![JsonValue::String("a\"b".to_string())]),
+                    ),
+                ])),
+            ),
         ]);
-        assert_eq!(json, r#"{"type":"response","n":3}"#);
+        assert_eq!(
+            json,
+            r#"{"type":"response","n":3,"data":{"flag":true,"items":["a\"b"]}}"#
+        );
     }
 }

@@ -2,7 +2,27 @@ import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { appendFileSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { defaultAssetRoot, IntegrityError } from "../integrity/startup";
+import { TRUSTED_KEYS } from "../integrity/trusted-keys";
+import { type TrustedKeyMap, verifyInstallation } from "../integrity/verify";
 import { StreamTransport } from "../ipc/transport";
+
+export const PACKAGED_NATIVE_ASSET_ID = "native-helper";
+
+export type NativeBinarySource = "override" | "packaged" | "development";
+
+export interface NativeBinaryInfo {
+  path: string;
+  source: NativeBinarySource;
+  verified: boolean;
+}
+
+export interface ResolveNativeBinaryOptions {
+  assetRoot?: string;
+  trustedKeys?: TrustedKeyMap;
+  configuredPath?: string;
+  developmentRoot?: string;
+}
 
 export interface NativeProcess {
   child: ChildProcessWithoutNullStreams;
@@ -13,22 +33,62 @@ export function repositoryRoot(): string {
   return resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 }
 
-export function resolveNativeBinary(): string {
-  const configured = process.env.SKYDIVE_NATIVE_BIN;
+function packagedAssetRoot(options: ResolveNativeBinaryOptions): string | null {
+  if (options.assetRoot !== undefined) {
+    return options.assetRoot;
+  }
+  try {
+    return defaultAssetRoot();
+  } catch {
+    return null;
+  }
+}
+
+function resolvePackagedNativeBinary(
+  assetRoot: string,
+  trustedKeys: TrustedKeyMap,
+): NativeBinaryInfo | null {
+  const result = verifyInstallation({ assetRoot, trustedKeys });
+  if (!result.ok) {
+    throw new IntegrityError(result.issues);
+  }
+  const asset = result.manifest.assets.find((entry) => entry.id === PACKAGED_NATIVE_ASSET_ID);
+  if (asset === undefined) {
+    return null;
+  }
+  return { path: resolve(assetRoot, asset.path), source: "packaged", verified: true };
+}
+
+export function resolveNativeBinaryInfo(
+  options: ResolveNativeBinaryOptions = {},
+): NativeBinaryInfo {
+  const configured = options.configuredPath ?? process.env.SKYDIVE_NATIVE_BIN;
   if (configured !== undefined && configured.length > 0) {
-    return resolve(configured);
+    return { path: resolve(configured), source: "override", verified: false };
+  }
+  const assetRoot = packagedAssetRoot(options);
+  if (assetRoot !== null) {
+    const packaged = resolvePackagedNativeBinary(assetRoot, options.trustedKeys ?? TRUSTED_KEYS);
+    if (packaged !== null) {
+      return packaged;
+    }
   }
   const executable = process.platform === "win32" ? "pi-skydive-native.exe" : "pi-skydive-native";
+  const targetRoot = options.developmentRoot ?? join(repositoryRoot(), "native", "target");
   const candidates = [
-    join(repositoryRoot(), "native", "target", "release", executable),
-    join(repositoryRoot(), "native", "target", "debug", executable),
+    join(targetRoot, "release", executable),
+    join(targetRoot, "debug", executable),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
-      return candidate;
+      return { path: candidate, source: "development", verified: false };
     }
   }
-  return candidates[0] ?? executable;
+  return { path: candidates[0] ?? executable, source: "development", verified: false };
+}
+
+export function resolveNativeBinary(): string {
+  return resolveNativeBinaryInfo().path;
 }
 
 export function spawnNativeProcess(binaryPath: string = resolveNativeBinary()): NativeProcess {
