@@ -1,3 +1,8 @@
+export type StopReason =
+  "speech_started" | "physical_takeover" | "emergency_stop" | "transport_closed" | "user_stop";
+
+export type StopListener = (reason: StopReason, generation: number) => void;
+
 export class StopRequestedError extends Error {
   constructor() {
     super("operation stopped");
@@ -7,27 +12,45 @@ export class StopRequestedError extends Error {
 
 export class StopController {
   private stopped = false;
-  private readonly listeners = new Set<() => void>();
+  private reason: StopReason | null = null;
+  private generation = 0;
+  private readonly listeners = new Set<StopListener>();
 
   get isStopped(): boolean {
     return this.stopped;
   }
 
-  stop(): void {
+  get stopReason(): StopReason | null {
+    return this.reason;
+  }
+
+  get interruptGeneration(): number {
+    return this.generation;
+  }
+
+  stop(reason: StopReason = "emergency_stop"): number {
     if (this.stopped) {
-      return;
+      return this.generation;
     }
     this.stopped = true;
+    this.reason = reason;
+    this.generation += 1;
     const listeners = [...this.listeners];
     this.listeners.clear();
     for (const listener of listeners) {
-      listener();
+      listener(reason, this.generation);
     }
+    return this.generation;
   }
 
-  onStop(listener: () => void): () => void {
+  reset(): void {
+    this.stopped = false;
+    this.reason = null;
+  }
+
+  onStop(listener: StopListener): () => void {
     if (this.stopped) {
-      listener();
+      listener(this.reason ?? "emergency_stop", this.generation);
       return () => {};
     }
     this.listeners.add(listener);

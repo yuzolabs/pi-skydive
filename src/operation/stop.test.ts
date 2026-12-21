@@ -18,6 +18,37 @@ describe("stop controller", () => {
     expect(notified).toBe(1);
   });
 
+  test("records the stop reason and advances the interrupt generation once", () => {
+    const stop = new StopController();
+    expect(stop.interruptGeneration).toBe(0);
+    const generations: number[] = [];
+    const reasons: string[] = [];
+    stop.onStop((reason, generation) => {
+      reasons.push(reason);
+      generations.push(generation);
+    });
+    expect(stop.stop("physical_takeover")).toBe(1);
+    expect(stop.stop("emergency_stop")).toBe(1);
+    expect(stop.stopReason).toBe("physical_takeover");
+    expect(stop.interruptGeneration).toBe(1);
+    expect(reasons).toEqual(["physical_takeover"]);
+    expect(generations).toEqual([1]);
+    stop.reset();
+    expect(stop.isStopped).toBe(false);
+    expect(stop.stopReason).toBeNull();
+    expect(stop.stop("speech_started")).toBe(2);
+  });
+
+  test("invokes late stop listeners immediately", () => {
+    const stop = new StopController();
+    stop.stop("emergency_stop");
+    const received: Array<{ reason: string; generation: number }> = [];
+    stop.onStop((reason, generation) => {
+      received.push({ reason, generation });
+    });
+    expect(received).toEqual([{ reason: "emergency_stop", generation: 1 }]);
+  });
+
   test("retries until the operation succeeds", async () => {
     const stop = new StopController();
     let attempts = 0;

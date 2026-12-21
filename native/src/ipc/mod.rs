@@ -295,7 +295,7 @@ impl NativeSession {
                 | "observe"
                 | "show_hud"
                 | "clear_hud"
-                | "mock_stop"
+                | "emergency_stop"
                 | "shutdown"
         ) {
             return vec![self.error_response(
@@ -492,7 +492,21 @@ impl NativeSession {
                 Ok(()) => vec![self.ok_response(&command_id)],
                 Err(message) => vec![self.error_response(&command_id, "hud_failed", &message)],
             },
-            "mock_stop" => {
+            "emergency_stop" => {
+                let reason = match string_param(&params, "reason") {
+                    None => "emergency_stop",
+                    Some(
+                        reason @ ("emergency_stop" | "speech_started" | "physical_takeover"
+                        | "transport_closed"),
+                    ) => reason,
+                    Some(other) => {
+                        return vec![self.error_response(
+                            &command_id,
+                            "invalid_message",
+                            &format!("unsupported stop reason: {other}"),
+                        )];
+                    }
+                };
                 let _ = self.hud.clear();
                 cua::shutdown_driver();
                 self.interrupt_generation += 1;
@@ -501,7 +515,7 @@ impl NativeSession {
                 let stop = Outgoing {
                     line: object_to_json(&[
                         ("type", JsonValue::String("stop".to_string())),
-                        ("reason", JsonValue::String("emergency_stop".to_string())),
+                        ("reason", JsonValue::String(reason.to_string())),
                         ("session_id", JsonValue::String(session_id)),
                         (
                             "interrupt_generation",
@@ -766,7 +780,7 @@ mod tests {
             string_field(&parse_line(&mismatch[0].line), "error_code"),
             Some("session_mismatch")
         );
-        let _ = session.handle_line(&command("c5", "s1", 0, 1, "o2", "mock_stop"));
+        let _ = session.handle_line(&command("c5", "s1", 0, 1, "o2", "emergency_stop"));
         let stopped = session.handle_line(&command("c6", "s1", 0, 1, "o2", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&stopped[0].line), "error_code"),
@@ -964,15 +978,39 @@ mod tests {
     }
 
     #[test]
-    fn mock_stop_emits_stop_event_with_advanced_generation() {
+    fn emergency_stop_emits_stop_event_with_advanced_generation() {
         let mut session = NativeSession::new();
         session.handle_line(&hello());
-        let responses = session.handle_line(&command("c1", "s1", 0, 1, "o1", "mock_stop"));
+        let responses = session.handle_line(&command("c1", "s1", 0, 1, "o1", "emergency_stop"));
         assert_eq!(responses.len(), 2);
         let stop = parse_line(&responses[1].line);
         assert_eq!(string_field(&stop, "type"), Some("stop"));
         assert_eq!(string_field(&stop, "reason"), Some("emergency_stop"));
         assert_eq!(integer_field(&stop, "interrupt_generation"), Some(1));
+    }
+
+    #[test]
+    fn emergency_stop_accepts_a_physical_takeover_reason_and_rejects_unknown_reasons() {
+        let mut session = NativeSession::new();
+        session.handle_line(&hello());
+        let responses = session.handle_line(
+            r#"{"type":"command","command_id":"c1","session_id":"s1","target_id":"t1","target_version":0,"observation_id":"o1","permission_generation":0,"interrupt_generation":0,"kind":"emergency_stop","params":{"reason":"physical_takeover"}}"#,
+        );
+        assert_eq!(responses.len(), 2);
+        let stop = parse_line(&responses[1].line);
+        assert_eq!(string_field(&stop, "reason"), Some("physical_takeover"));
+        assert_eq!(integer_field(&stop, "interrupt_generation"), Some(1));
+
+        let mut invalid = NativeSession::new();
+        invalid.handle_line(&hello());
+        let rejected = invalid.handle_line(
+            r#"{"type":"command","command_id":"c1","session_id":"s1","target_id":"t1","target_version":0,"observation_id":"o1","permission_generation":0,"interrupt_generation":0,"kind":"emergency_stop","params":{"reason":"mystery"}}"#,
+        );
+        assert_eq!(
+            string_field(&parse_line(&rejected[0].line), "error_code"),
+            Some("invalid_message")
+        );
+        assert!(!invalid.stopped);
     }
 
     #[test]

@@ -37,7 +37,7 @@ export const CommandKindSchema = Type.Union([
   Type.Literal("observe"),
   Type.Literal("show_hud"),
   Type.Literal("clear_hud"),
-  Type.Literal("mock_stop"),
+  Type.Literal("emergency_stop"),
   Type.Literal("shutdown"),
 ]);
 export type CommandKind = Static<typeof CommandKindSchema>;
@@ -212,7 +212,7 @@ export function parseObservationData(value: unknown): ParseResult<ObservationDat
 export type CommandDataResult =
   | { kind: "list_windows"; data: ListWindowsData }
   | { kind: "observe"; data: ObservationData }
-  | { kind: "ping" | "show_hud" | "clear_hud" | "mock_stop" | "shutdown" };
+  | { kind: "ping" | "show_hud" | "clear_hud" | "emergency_stop" | "shutdown" };
 
 export function parseCommandData(
   kind: CommandKind,
@@ -230,7 +230,7 @@ export function parseCommandData(
     case "ping":
     case "show_hud":
     case "clear_hud":
-    case "mock_stop":
+    case "emergency_stop":
     case "shutdown":
       return { ok: true, value: { kind } };
     default: {

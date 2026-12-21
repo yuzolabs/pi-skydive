@@ -1,5 +1,10 @@
+import {
+  type RetryOptions,
+  StopController,
+  StopRequestedError,
+  withRetry,
+} from "../operation/stop";
 import { commonSharedBrowserRoots, createDedicatedProfile } from "./profile";
-import { type RetryOptions, StopController, StopRequestedError, withRetry } from "./stop";
 import { evaluateLocalTarget } from "./targets";
 import type {
   BrowserBlockReason,
