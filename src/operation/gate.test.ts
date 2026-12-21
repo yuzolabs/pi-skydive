@@ -72,7 +72,7 @@ class MockBackend implements OperationBackend<string, string> {
   }
 }
 
-function setup() {
+function setup(options: { verifySendPermission?: () => boolean } = {}) {
   const approvals = new ApprovalController();
   const stop = new StopController();
   approvals.beginSession({ sessionId: "session-1", target });
@@ -89,6 +89,9 @@ function setup() {
     approvals,
     stop,
     context: () => context,
+    ...(options.verifySendPermission === undefined
+      ? {}
+      : { verifySendPermission: () => options.verifySendPermission?.() ?? false }),
   });
   return {
     approvals,
@@ -231,6 +234,59 @@ describe("OperationGate approval checks", () => {
     expect(backend.calls).toHaveLength(0);
   });
 
+  test("consumes a grant supplied for a normal operation on a newly approved target", async () => {
+    const { gate, approvals, setContext } = setup();
+    const backend = new MockBackend();
+    setContext({ targetId: "window:99" });
+    const request = operationRequest({
+      target: { kind: "window", targetId: "window:99", openedByTask: false },
+      observationId: "obs-1",
+      elementId: "el-1",
+    });
+    const targetExpectation = expectation({ targetId: "window:99" });
+    expect(
+      await gate.submit(command("op-0", { request, expectation: targetExpectation }), backend),
+    ).toMatchObject({ kind: "blocked", reason: "approval_required" });
+    const approval = approvals.approveOperation(request, "user_key");
+    if (approval.kind !== "granted") {
+      throw new Error("expected grant");
+    }
+    expect(
+      await gate.submit(
+        command("op-1", { request, expectation: targetExpectation, grant: approval.grant }),
+        backend,
+      ),
+    ).toEqual({ kind: "ok", value: "op-1" });
+    expect(
+      await gate.submit(
+        command("op-2", { request, expectation: targetExpectation, grant: approval.grant }),
+        backend,
+      ),
+    ).toMatchObject({ kind: "blocked", reason: "approval_invalid" });
+    expect(backend.calls).toHaveLength(1);
+  });
+
+  test("checks send permission when reconfirmation requires it", async () => {
+    const { gate, setContext } = setup({ verifySendPermission: () => false });
+    const backend = new MockBackend();
+    setContext({ targetId: "window:99" });
+    const request = operationRequest({
+      target: { kind: "window", targetId: "window:99", openedByTask: false },
+      observationId: "obs-1",
+      elementId: "el-1",
+    });
+    const result = await gate.submit(
+      command("op-1", { request, expectation: expectation({ targetId: "window:99" }) }),
+      backend,
+    );
+    expect(result).toEqual({
+      kind: "blocked",
+      reason: "approval_required",
+      detail: "send_permission_required",
+    });
+    expect(backend.calls).toHaveLength(0);
+  });
+
   test("rejects a grant issued for a different element", async () => {
     const { gate, approvals } = setup();
     const backend = new MockBackend();
@@ -285,7 +341,11 @@ describe("OperationGate stop control", () => {
     expect(generation).toBe(1);
     expect(stop.stopReason).toBe("emergency_stop");
     expect(events).toEqual(["desktop:emergency_stop:1", "browser:emergency_stop:1"]);
-    expect(await first).toEqual({ kind: "blocked", reason: "stopped" });
+    expect(await first).toEqual({
+      kind: "unknown",
+      reason: "result_unknown",
+      message: "stop requested after dispatch",
+    });
     expect(await second).toEqual({ kind: "blocked", reason: "stopped" });
     expect(inFlight.calls).toHaveLength(1);
     expect(queued.calls).toHaveLength(0);
@@ -312,7 +372,11 @@ describe("OperationGate stop control", () => {
       setTimeout(resolveDelay, 5);
     });
     stop.stop("physical_takeover");
-    expect(await first).toEqual({ kind: "blocked", reason: "stopped" });
+    expect(await first).toEqual({
+      kind: "unknown",
+      reason: "result_unknown",
+      message: "stop requested after dispatch",
+    });
     expect(await second).toEqual({ kind: "blocked", reason: "stopped" });
     release();
     expect(backend.calls).toHaveLength(1);
@@ -327,7 +391,25 @@ describe("OperationGate stop control", () => {
     expect(gate.discardPending()).toBe(1);
     expect(await second).toEqual({ kind: "blocked", reason: "stopped" });
     gate.emergencyStop();
-    expect(await first).toEqual({ kind: "blocked", reason: "stopped" });
+    expect(await first).toEqual({
+      kind: "unknown",
+      reason: "result_unknown",
+      message: "stop requested after dispatch",
+    });
+  });
+
+  test("keeps permanent stop handlers across reset", async () => {
+    const { gate, approvals, stop } = setup();
+    const events: string[] = [];
+    gate.registerStopHandler((reason) => {
+      events.push(reason);
+    });
+    gate.emergencyStop("emergency_stop");
+    approvals.beginSession({ sessionId: "session-1", target });
+    stop.reset();
+    gate.emergencyStop("physical_takeover");
+    expect(events).toEqual(["emergency_stop", "physical_takeover"]);
+    expect(approvals.snapshot().stopped).toBe(true);
   });
 });
 

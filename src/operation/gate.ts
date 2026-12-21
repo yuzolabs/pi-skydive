@@ -1,5 +1,6 @@
 import type { ApprovalController } from "../approval/controller";
-import { StopController, type StopReason, StopRequestedError } from "./stop";
+import type { OperationRequest } from "../approval/types";
+import { awaitWithStop, StopController, type StopReason, StopRequestedError } from "./stop";
 import {
   type ExecutionContext,
   type OperationBackend,
@@ -16,6 +17,7 @@ export interface OperationGateOptions {
   readonly approvals: ApprovalController;
   readonly stop?: StopController;
   readonly context: () => ExecutionContext;
+  readonly verifySendPermission?: (request: OperationRequest) => boolean;
 }
 
 interface QueuedOperation {
@@ -28,36 +30,22 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function awaitWithStop<T>(promise: Promise<T>, stop: StopController): Promise<T> {
-  void promise.catch(() => undefined);
-  let unsubscribe: () => void = () => {};
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        unsubscribe = stop.onStop(() => {
-          reject(new StopRequestedError());
-        });
-      }),
-    ]);
-  } finally {
-    unsubscribe();
-  }
-}
-
 export class OperationGate {
   private readonly approvals: ApprovalController;
   private readonly stop: StopController;
   private readonly context: () => ExecutionContext;
+  private readonly verifySendPermission: ((request: OperationRequest) => boolean) | undefined;
   private readonly seenOperationIds = new Set<string>();
   private readonly queue: QueuedOperation[] = [];
   private readonly stopUnsubscribe: () => void;
   private running = false;
+  private activeExecution: Promise<void> | null = null;
 
   constructor(options: OperationGateOptions) {
     this.approvals = options.approvals;
     this.stop = options.stop ?? new StopController();
     this.context = options.context;
+    this.verifySendPermission = options.verifySendPermission;
     this.stopUnsubscribe = this.stop.onStop(() => {
       this.approvals.stop();
       this.discardPending("stopped");
@@ -135,6 +123,10 @@ export class OperationGate {
         }
         const result = await this.runOne(item.command, item.backend);
         item.resolve(result);
+        const active = this.activeExecution;
+        if (active !== null) {
+          await active;
+        }
       }
     } finally {
       this.running = false;
@@ -150,29 +142,69 @@ export class OperationGate {
       return preflight;
     }
     const decision = this.approvals.evaluateOperation(command.request);
-    if (decision.kind === "deny") {
-      return { kind: "blocked", reason: "operation_denied", detail: decision.reason };
+    let needsApproval = false;
+    let detail: string | undefined;
+    switch (decision.kind) {
+      case "deny":
+        return { kind: "blocked", reason: "operation_denied", detail: decision.reason };
+      case "allow":
+        break;
+      case "require_operation_approval":
+        needsApproval = true;
+        detail = decision.reason;
+        break;
+      case "require_reconfirmation":
+        needsApproval = decision.requiresOperationApproval;
+        detail = decision.reason;
+        if (
+          decision.requiresSendPermission &&
+          this.verifySendPermission !== undefined &&
+          !this.verifySendPermission(command.request)
+        ) {
+          return {
+            kind: "blocked",
+            reason: "approval_required",
+            detail: "send_permission_required",
+          };
+        }
+        break;
+      default: {
+        const exhaustive: never = decision;
+        return exhaustive;
+      }
     }
-    const needsApproval =
-      decision.kind === "require_operation_approval" ||
-      (decision.kind === "require_reconfirmation" && decision.requiresOperationApproval);
-    if (needsApproval) {
-      if (command.grant === undefined) {
-        return { kind: "blocked", reason: "approval_required", detail: decision.reason };
-      }
+    if (command.grant !== undefined) {
       if (!this.approvals.authorizeOperation(command.request, command.grant)) {
-        return { kind: "blocked", reason: "approval_invalid", detail: decision.reason };
+        return {
+          kind: "blocked",
+          reason: "approval_invalid",
+          ...(detail === undefined ? {} : { detail }),
+        };
       }
+    } else if (needsApproval) {
+      return {
+        kind: "blocked",
+        reason: "approval_required",
+        ...(detail === undefined ? {} : { detail }),
+      };
     }
     const recheck = this.verify(command);
     if (recheck !== null) {
       return recheck;
     }
+    let dispatched = false;
     try {
-      const result = await awaitWithStop(backend.execute(command), this.stop);
-      if (this.stop.isStopped) {
-        return { kind: "blocked", reason: "stopped" };
-      }
+      const execution = backend.execute(command);
+      dispatched = true;
+      this.activeExecution = execution.then(
+        () => {
+          this.activeExecution = null;
+        },
+        () => {
+          this.activeExecution = null;
+        },
+      );
+      const result = await awaitWithStop(execution, this.stop);
       if (result.kind === "unknown") {
         return {
           kind: "unknown",
@@ -182,14 +214,24 @@ export class OperationGate {
       }
       return { kind: "ok", value: result.value };
     } catch (error) {
+      if (error instanceof StopRequestedError) {
+        if (dispatched) {
+          return {
+            kind: "unknown",
+            reason: "result_unknown",
+            message: "stop requested after dispatch",
+          };
+        }
+        return { kind: "blocked", reason: "stopped" };
+      }
       if (error instanceof OperationOutcomeUnknownError) {
         return { kind: "unknown", reason: "result_unknown", message: error.message };
       }
-      if (error instanceof StopRequestedError) {
-        return { kind: "blocked", reason: "stopped" };
-      }
       if (error instanceof OperationFailedError) {
         return { kind: "blocked", reason: "operation_failed", message: error.message };
+      }
+      if (dispatched) {
+        return { kind: "unknown", reason: "result_unknown", message: errorMessage(error) };
       }
       return { kind: "blocked", reason: "operation_failed", message: errorMessage(error) };
     }

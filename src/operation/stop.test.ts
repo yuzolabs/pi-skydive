@@ -49,6 +49,18 @@ describe("stop controller", () => {
     expect(received).toEqual([{ reason: "emergency_stop", generation: 1 }]);
   });
 
+  test("keeps permanent listeners across reset and notifies them again", () => {
+    const stop = new StopController();
+    const received: string[] = [];
+    stop.onStop((reason) => {
+      received.push(reason);
+    });
+    stop.stop("emergency_stop");
+    stop.reset();
+    stop.stop("physical_takeover");
+    expect(received).toEqual(["emergency_stop", "physical_takeover"]);
+  });
+
   test("retries until the operation succeeds", async () => {
     const stop = new StopController();
     let attempts = 0;

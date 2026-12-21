@@ -36,7 +36,6 @@ export class StopController {
     this.reason = reason;
     this.generation += 1;
     const listeners = [...this.listeners];
-    this.listeners.clear();
     for (const listener of listeners) {
       listener(reason, this.generation);
     }
@@ -49,11 +48,10 @@ export class StopController {
   }
 
   onStop(listener: StopListener): () => void {
+    this.listeners.add(listener);
     if (this.stopped) {
       listener(this.reason ?? "emergency_stop", this.generation);
-      return () => {};
     }
-    this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
@@ -63,6 +61,23 @@ export class StopController {
     if (this.stopped) {
       throw new StopRequestedError();
     }
+  }
+}
+
+export async function awaitWithStop<T>(promise: Promise<T>, stop: StopController): Promise<T> {
+  void promise.catch(() => undefined);
+  let unsubscribe: () => void = () => {};
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        unsubscribe = stop.onStop(() => {
+          reject(new StopRequestedError());
+        });
+      }),
+    ]);
+  } finally {
+    unsubscribe();
   }
 }
 

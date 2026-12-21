@@ -212,6 +212,63 @@ impl NativeSession {
                 "session_id does not match",
             )];
         }
+        let Some(kind) = string_field(object, "kind") else {
+            return vec![self.error_response(&command_id, "invalid_message", "kind is required")];
+        };
+        if !matches!(
+            kind,
+            "ping"
+                | "list_windows"
+                | "observe"
+                | "show_hud"
+                | "clear_hud"
+                | "emergency_stop"
+                | "shutdown"
+        ) {
+            return vec![self.error_response(
+                &command_id,
+                "invalid_message",
+                &format!("unsupported command kind: {kind}"),
+            )];
+        }
+        let params = object
+            .get("params")
+            .and_then(|value| match value {
+                JsonValue::Object(map) => Some(map.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if kind == "shutdown" {
+            self.seen_commands.insert(command_id.clone());
+            let _ = self.hud.clear();
+            cua::shutdown_driver();
+            return vec![Outgoing {
+                line: self.ok_response(&command_id).line,
+                exit_after: true,
+            }];
+        }
+        if kind == "emergency_stop" {
+            let reason = match string_param(&params, "reason") {
+                None => "emergency_stop",
+                Some(
+                    reason @ ("emergency_stop" | "speech_started" | "physical_takeover"
+                    | "transport_closed"),
+                ) => reason,
+                Some(other) => {
+                    return vec![self.error_response(
+                        &command_id,
+                        "invalid_message",
+                        &format!("unsupported stop reason: {other}"),
+                    )];
+                }
+            };
+            self.seen_commands.insert(command_id.clone());
+            if self.stopped {
+                return vec![self.ok_response(&command_id)];
+            }
+            let stop = self.stop_event(reason);
+            return vec![self.ok_response(&command_id), stop];
+        }
         if self.stopped {
             return vec![self.error_response(&command_id, "stopped", "session is stopped")];
         }
@@ -285,33 +342,6 @@ impl NativeSession {
                 "permission_generation is older than the current approval generation",
             )];
         }
-        let Some(kind) = string_field(object, "kind") else {
-            return vec![self.error_response(&command_id, "invalid_message", "kind is required")];
-        };
-        if !matches!(
-            kind,
-            "ping"
-                | "list_windows"
-                | "observe"
-                | "show_hud"
-                | "clear_hud"
-                | "emergency_stop"
-                | "shutdown"
-        ) {
-            return vec![self.error_response(
-                &command_id,
-                "invalid_message",
-                &format!("unsupported command kind: {kind}"),
-            )];
-        }
-        let params = object
-            .get("params")
-            .and_then(|value| match value {
-                JsonValue::Object(map) => Some(map.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
-
         let target_scoped = matches!(kind, "observe" | "show_hud");
         let target_transition = if target_scoped {
             match self.validate_target_command(
@@ -492,49 +522,27 @@ impl NativeSession {
                 Ok(()) => vec![self.ok_response(&command_id)],
                 Err(message) => vec![self.error_response(&command_id, "hud_failed", &message)],
             },
-            "emergency_stop" => {
-                let reason = match string_param(&params, "reason") {
-                    None => "emergency_stop",
-                    Some(
-                        reason @ ("emergency_stop" | "speech_started" | "physical_takeover"
-                        | "transport_closed"),
-                    ) => reason,
-                    Some(other) => {
-                        return vec![self.error_response(
-                            &command_id,
-                            "invalid_message",
-                            &format!("unsupported stop reason: {other}"),
-                        )];
-                    }
-                };
-                let _ = self.hud.clear();
-                cua::shutdown_driver();
-                self.interrupt_generation += 1;
-                self.stopped = true;
-                let session_id = self.session_id.clone().unwrap_or_default();
-                let stop = Outgoing {
-                    line: object_to_json(&[
-                        ("type", JsonValue::String("stop".to_string())),
-                        ("reason", JsonValue::String(reason.to_string())),
-                        ("session_id", JsonValue::String(session_id)),
-                        (
-                            "interrupt_generation",
-                            JsonValue::Integer(self.interrupt_generation),
-                        ),
-                    ]),
-                    exit_after: false,
-                };
-                vec![self.ok_response(&command_id), stop]
-            }
-            "shutdown" => {
-                let _ = self.hud.clear();
-                cua::shutdown_driver();
-                vec![Outgoing {
-                    line: self.ok_response(&command_id).line,
-                    exit_after: true,
-                }]
-            }
             _ => unreachable!("command kind was validated above"),
+        }
+    }
+
+    fn stop_event(&mut self, reason: &str) -> Outgoing {
+        let _ = self.hud.clear();
+        cua::shutdown_driver();
+        self.interrupt_generation += 1;
+        self.stopped = true;
+        let session_id = self.session_id.clone().unwrap_or_default();
+        Outgoing {
+            line: object_to_json(&[
+                ("type", JsonValue::String("stop".to_string())),
+                ("reason", JsonValue::String(reason.to_string())),
+                ("session_id", JsonValue::String(session_id)),
+                (
+                    "interrupt_generation",
+                    JsonValue::Integer(self.interrupt_generation),
+                ),
+            ]),
+            exit_after: false,
         }
     }
 
@@ -1011,6 +1019,37 @@ mod tests {
             Some("invalid_message")
         );
         assert!(!invalid.stopped);
+    }
+
+    #[test]
+    fn emergency_stop_is_idempotent_and_shutdown_works_after_stop() {
+        let mut session = NativeSession::new();
+        session.handle_line(&hello());
+        let first = session.handle_line(&command("c1", "s1", 0, 1, "o1", "emergency_stop"));
+        assert_eq!(first.len(), 2);
+        let second = session.handle_line(&command("c2", "s1", 0, 1, "o1", "emergency_stop"));
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            string_field(&parse_line(&second[0].line), "status"),
+            Some("ok")
+        );
+        assert_eq!(session.interrupt_generation, 1);
+        let stale_shutdown =
+            session.handle_line(&command_with("c3", "s1", "t1", 0, 0, 1, "o1", "shutdown"));
+        assert_eq!(stale_shutdown.len(), 1);
+        assert!(stale_shutdown[0].exit_after);
+    }
+
+    #[test]
+    fn emergency_stop_ignores_stale_generations() {
+        let mut session = NativeSession::new();
+        session.handle_line(&hello());
+        session.interrupt_generation = 5;
+        let responses = session.handle_line(&command("c1", "s1", 0, 1, "o1", "emergency_stop"));
+        assert_eq!(responses.len(), 2);
+        let stop = parse_line(&responses[1].line);
+        assert_eq!(string_field(&stop, "reason"), Some("emergency_stop"));
+        assert_eq!(integer_field(&stop, "interrupt_generation"), Some(6));
     }
 
     #[test]
