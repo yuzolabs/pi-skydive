@@ -1,3 +1,5 @@
+import { mkdirSync } from "node:fs";
+import { basename, join } from "node:path";
 import type { BrowserContext, Download, Page } from "playwright-core";
 import { chromium } from "playwright-core";
 import { parseAriaSnapshot } from "./aria";
@@ -39,10 +41,14 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
   private readonly attachedPages = new WeakSet<Page>();
   private readonly sceneRevisions = new Map<string, number>();
   private readonly downloads = new Map<string, DownloadEntry>();
+  private readonly options: PlaywrightDriverOptions;
+  private downloadsDirectory: string | null = null;
   private tabCounter = 0;
   private downloadCounter = 0;
 
-  constructor(private readonly options: PlaywrightDriverOptions = {}) {}
+  constructor(options: PlaywrightDriverOptions = {}) {
+    this.options = options;
+  }
 
   async launch(profile: BrowserProfile): Promise<void> {
     if (this.context !== null) {
@@ -54,19 +60,30 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
         ? {}
         : { executablePath: this.options.executablePath }),
     };
-    this.context = await chromium.launchPersistentContext(profile.directory, launchOptions);
-    this.context.on("page", (page) => {
-      this.attachPage(page);
-    });
-    for (const page of this.context.pages()) {
-      this.attachPage(page);
+    const context = await chromium.launchPersistentContext(profile.directory, launchOptions);
+    this.context = context;
+    this.downloadsDirectory = join(profile.directory, "downloads");
+    try {
+      context.on("page", (page) => {
+        this.attachPage(page);
+      });
+      for (const page of context.pages()) {
+        this.attachPage(page);
+      }
+      await this.installRoute();
+    } catch (error) {
+      this.context = null;
+      this.downloadsDirectory = null;
+      this.routeInstalled = false;
+      await context.close().catch(() => undefined);
+      throw error;
     }
-    await this.installRoute();
   }
 
   async close(): Promise<void> {
     const context = this.context;
     this.context = null;
+    this.downloadsDirectory = null;
     this.routeInstalled = false;
     this.pageIds.clear();
     this.pagesById.clear();
@@ -106,7 +123,16 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     if (options.openedByTask) {
       this.openedByTask.add(tabId);
     }
-    await page.goto(url, { waitUntil: "load" });
+    try {
+      await page.goto(url, { waitUntil: "load" });
+    } catch (error) {
+      await page.close().catch(() => undefined);
+      this.pageIds.delete(page);
+      this.pagesById.delete(tabId);
+      this.openedByTask.delete(tabId);
+      this.sceneRevisions.delete(tabId);
+      throw error;
+    }
     return {
       tabId,
       url: page.url(),
@@ -301,10 +327,19 @@ export class PlaywrightBrowserDriver implements BrowserDriver {
     };
     const entry: DownloadEntry = { download, record };
     this.downloads.set(downloadId, entry);
-    download.path().then(
-      (path) => {
+    const directory = this.downloadsDirectory;
+    if (directory === null) {
+      entry.record = { ...entry.record, state: "failed" };
+      return;
+    }
+    const downloadDirectory = join(directory, downloadId);
+    const fileName = basename(download.suggestedFilename()) || downloadId;
+    const targetPath = join(downloadDirectory, fileName);
+    mkdirSync(downloadDirectory, { recursive: true });
+    download.saveAs(targetPath).then(
+      () => {
         if (entry.record.state === "started") {
-          entry.record = { ...entry.record, state: "completed", filePath: path };
+          entry.record = { ...entry.record, state: "completed", filePath: targetPath };
         }
       },
       () => {

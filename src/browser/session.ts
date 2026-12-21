@@ -70,8 +70,10 @@ export class BrowserSession {
   private readonly retryOptions: RetryOptions;
   private readonly sharedBrowserRoots: readonly string[];
   private readonly stopTimeoutMs: number;
+  private readonly options: BrowserSessionOptions;
 
-  constructor(private readonly options: BrowserSessionOptions) {
+  constructor(options: BrowserSessionOptions) {
+    this.options = options;
     this.inputEnabled = options.inputEnabled ?? false;
     this.retryOptions = options.retry ?? { attempts: 1, delayMs: 0 };
     this.sharedBrowserRoots = options.sharedBrowserRoots ?? commonSharedBrowserRoots();
@@ -113,6 +115,7 @@ export class BrowserSession {
         (url) => evaluateLocalTarget(url).kind === "allow",
       );
     } catch (error) {
+      await this.options.driver.close().catch(() => undefined);
       this.profile = null;
       this.state = "idle";
       return this.blocked("operation_failed", errorMessage(error));
