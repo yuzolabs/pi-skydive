@@ -25,6 +25,8 @@ const DIB_RGB_COLORS: u32 = 0;
 const SRCCOPY: u32 = 0x00CC_0020;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const MDT_EFFECTIVE_DPI: i32 = 0;
+const MAX_CAPTURE_PIXELS: u64 = 2_000_000;
+const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -91,7 +93,9 @@ unsafe extern "system" {
     fn GetWindowRect(hwnd: Hwnd, rect: *mut WinRect) -> Bool;
     fn GetDpiForWindow(hwnd: Hwnd) -> Uint;
     fn PrintWindow(hwnd: Hwnd, hdc: Hdc, flags: Uint) -> Bool;
-    fn GetDC(hwnd: Hwnd) -> Hdc;
+    fn GetWindowDC(hwnd: Hwnd) -> Hdc;
+    fn SetProcessDpiAwarenessContext(value: isize) -> Bool;
+    fn SetProcessDPIAware() -> Bool;
     fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
     fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Hmonitor;
     fn GetMonitorInfoW(monitor: Hmonitor, info: *mut MonitorInfo) -> Bool;
@@ -291,13 +295,53 @@ pub fn is_window(hwnd: i64) -> bool {
     unsafe { IsWindow(handle) != 0 }
 }
 
+pub fn init_process_dpi_awareness() {
+    // SAFETY: called once at process start before any window or display query.
+    let applied =
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    if applied == 0 {
+        // SAFETY: fallback for Windows versions without per-monitor V2 awareness.
+        unsafe {
+            SetProcessDPIAware();
+        }
+    }
+}
+
 pub fn window_bounds(hwnd: i64) -> Option<Rect> {
     let handle = hwnd as usize as Hwnd;
     // SAFETY: `handle` is validated before use; IsWindow tolerates stale handles.
     if unsafe { IsWindow(handle) } == 0 {
         return None;
     }
+    // SAFETY: `handle` is a valid window handle.
+    let visible = unsafe { IsWindowVisible(handle) } != 0;
+    // SAFETY: `handle` is a valid window handle.
+    let minimized = unsafe { IsIconic(handle) } != 0;
+    if !visible || minimized || is_cloaked(handle) {
+        return None;
+    }
     dwm_frame_bounds(handle).or_else(|| window_rect(handle))
+}
+
+pub fn monitor_bounds_for_window(hwnd: i64) -> Option<Rect> {
+    let handle = hwnd as usize as Hwnd;
+    // SAFETY: MonitorFromWindow accepts any handle and returns a monitor or null.
+    let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_null() {
+        return None;
+    }
+    let mut info = MonitorInfo {
+        cbSize: size_of::<MonitorInfo>() as u32,
+        rcMonitor: WinRect::default(),
+        rcWork: WinRect::default(),
+        dwFlags: 0,
+    };
+    // SAFETY: `info` is initialized with its own size and is writable for the call.
+    if unsafe { GetMonitorInfoW(monitor, &raw mut info) } == 0 {
+        return None;
+    }
+    let converted = Rect::from(info.rcMonitor);
+    (!converted.is_empty()).then_some(converted)
 }
 
 pub fn capture_window(hwnd: i64) -> Result<CapturedImage, String> {
@@ -306,20 +350,19 @@ pub fn capture_window(hwnd: i64) -> Result<CapturedImage, String> {
     if unsafe { IsWindow(handle) } == 0 {
         return Err(format!("window {hwnd} is not available"));
     }
-    let bounds = dwm_frame_bounds(handle)
-        .or_else(|| window_rect(handle))
-        .ok_or_else(|| format!("window {hwnd} has no usable bounds"))?;
+    let bounds =
+        window_rect(handle).ok_or_else(|| format!("window {hwnd} has no usable bounds"))?;
     let width = bounds.width;
     let height = bounds.height;
     if width <= 0 || height <= 0 {
         return Err(format!("window {hwnd} has an empty capture area"));
     }
-    if width > 16_384 || height > 16_384 {
+    if width as u64 * height as u64 > MAX_CAPTURE_PIXELS {
         return Err(format!("window {hwnd} is too large to capture"));
     }
 
-    // SAFETY: `handle` is a valid window handle, and GetDC returns either a valid DC or null.
-    let window_dc = unsafe { GetDC(handle) };
+    // SAFETY: `handle` is a valid window handle, and GetWindowDC returns a DC or null.
+    let window_dc = unsafe { GetWindowDC(handle) };
     if window_dc.is_null() {
         return Err(format!("cannot acquire a device context for window {hwnd}"));
     }
@@ -341,10 +384,10 @@ pub fn capture_window(hwnd: i64) -> Result<CapturedImage, String> {
         bmiColors: [0],
     };
 
-    // SAFETY: `window_dc` is a valid device context from GetDC.
+    // SAFETY: `window_dc` is a valid device context from GetWindowDC.
     let memory_dc = unsafe { CreateCompatibleDC(window_dc) };
     if memory_dc.is_null() {
-        // SAFETY: `window_dc` was obtained from GetDC for the same handle.
+        // SAFETY: `window_dc` was obtained from GetWindowDC for the same handle.
         unsafe { ReleaseDC(handle, window_dc) };
         return Err("cannot create a compatible device context".to_string());
     }

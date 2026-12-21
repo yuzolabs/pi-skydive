@@ -2,6 +2,7 @@ pub mod geometry;
 pub mod overlay;
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ enum HudCommand {
 pub struct HudService {
     sender: Option<Sender<HudCommand>>,
     handle: Option<JoinHandle<()>>,
-    active: Option<ActiveHud>,
+    active: Arc<Mutex<Option<ActiveHud>>>,
 }
 
 impl Default for HudService {
@@ -43,12 +44,18 @@ impl HudService {
         Self {
             sender: None,
             handle: None,
-            active: None,
+            active: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub fn active(&self) -> Option<&ActiveHud> {
-        self.active.as_ref()
+    pub fn active(&self) -> Option<ActiveHud> {
+        self.active.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn set_active(&self, active: Option<ActiveHud>) {
+        if let Ok(mut guard) = self.active.lock() {
+            *guard = active;
+        }
     }
 
     fn ensure_worker(&mut self) {
@@ -56,7 +63,8 @@ impl HudService {
             return;
         }
         let (sender, receiver) = mpsc::channel();
-        let handle = thread::spawn(move || worker_loop(receiver));
+        let active = Arc::clone(&self.active);
+        let handle = thread::spawn(move || worker_loop(receiver, active));
         self.sender = Some(sender);
         self.handle = Some(handle);
     }
@@ -79,21 +87,21 @@ impl HudService {
             .map_err(|_| "HUD update timed out".to_string())?;
         match &result {
             Ok(()) => {
-                self.active = Some(ActiveHud {
+                self.set_active(Some(ActiveHud {
                     target_id: spec.target_id,
                     observation_id: spec.observation_id,
                     element_id: spec.element_id,
-                });
+                }));
             }
             Err(_) => {
-                self.active = None;
+                self.set_active(None);
             }
         }
         result
     }
 
     pub fn clear(&mut self) -> Result<(), String> {
-        self.active = None;
+        self.set_active(None);
         let Some(sender) = self.sender.as_ref() else {
             return Ok(());
         };
@@ -112,7 +120,7 @@ impl HudService {
     }
 
     pub fn shutdown(&mut self) {
-        self.active = None;
+        self.set_active(None);
         if let Some(sender) = self.sender.take() {
             let _ = sender.send(HudCommand::Shutdown);
         }
@@ -128,7 +136,13 @@ impl Drop for HudService {
     }
 }
 
-fn worker_loop(receiver: Receiver<HudCommand>) {
+fn clear_active(active: &Arc<Mutex<Option<ActiveHud>>>) {
+    if let Ok(mut guard) = active.lock() {
+        *guard = None;
+    }
+}
+
+fn worker_loop(receiver: Receiver<HudCommand>, active: Arc<Mutex<Option<ActiveHud>>>) {
     let mut backend: Option<Box<dyn OverlayBackend>> = None;
     let mut model: Option<HudModel> = None;
     loop {
@@ -180,6 +194,7 @@ fn worker_loop(receiver: Receiver<HudCommand>) {
                     let _ = current.clear();
                 }
                 model = None;
+                clear_active(&active);
                 let result = match backend.as_mut() {
                     Some(overlay) => overlay.hide(),
                     None => Ok(()),
@@ -187,6 +202,7 @@ fn worker_loop(receiver: Receiver<HudCommand>) {
                 let _ = reply.send(result);
             }
             Ok(HudCommand::Shutdown) => {
+                clear_active(&active);
                 if let Some(overlay) = backend.as_mut() {
                     let _ = overlay.hide();
                 }
@@ -209,8 +225,12 @@ fn worker_loop(receiver: Receiver<HudCommand>) {
                         if let Some(overlay) = backend.as_mut() {
                             let _ = overlay.hide();
                         }
-                        if reason == HudHideReason::TargetLost {
+                        if matches!(
+                            reason,
+                            HudHideReason::TargetLost | HudHideReason::WindowResized
+                        ) {
                             model = None;
+                            clear_active(&active);
                         }
                     }
                     HudUpdate::Unchanged => {}

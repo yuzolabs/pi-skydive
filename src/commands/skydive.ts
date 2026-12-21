@@ -83,7 +83,8 @@ function formatWindows(data: ListWindowsData): string {
 }
 
 function formatObservation(observation: ObservationData): string {
-  const header = `Window "${observation.window.title}" (${observation.target_id}) observation_id=${observation.observation_id} uia_source=${observation.uia_source} elements=${observation.elements.length}`;
+  const uiaError = observation.uia_error === undefined ? "" : ` uia_error=${observation.uia_error}`;
+  const header = `Window "${observation.window.title}" (${observation.target_id}) observation_id=${observation.observation_id} uia_source=${observation.uia_source}${uiaError} elements=${observation.elements.length}`;
   if (observation.elements.length === 0) {
     return `${header}\nNo UI elements were observed.`;
   }
@@ -204,9 +205,6 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     const previousVersion = this.targetVersions.get(targetId) ?? 0;
     const targetVersion = previousVersion + 1;
     const observationId = randomUUID();
-    if (session.currentTarget.targetId !== targetId) {
-      session.advancePermissionGeneration();
-    }
     session.updateTarget({ targetId, targetVersion, observationId });
     this.lastObservation = null;
     const params: Record<string, unknown> = { include_image: options.includeImage ?? false };
@@ -636,6 +634,7 @@ function registerToolSpec<TParams extends TSchema>(
     promptSnippet: spec.promptSnippet,
     parameters: spec.parameters,
     executionMode: "sequential",
+    defaultActive: false,
     async execute(_toolCallId, params) {
       return spec.run(params);
     },

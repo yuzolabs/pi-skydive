@@ -125,10 +125,18 @@ describe("desktop tool specs", () => {
 
   test("registers all four desktop tools with sequential execution", () => {
     const { runtime } = createStubRuntime();
-    const registered: Array<{ name: string; executionMode: string | undefined }> = [];
+    const registered: Array<{
+      name: string;
+      executionMode: string | undefined;
+      defaultActive: boolean | undefined;
+    }> = [];
     const registrar: DesktopToolRegistrar = {
       registerTool(tool) {
-        registered.push({ name: tool.name, executionMode: tool.executionMode });
+        registered.push({
+          name: tool.name,
+          executionMode: tool.executionMode,
+          defaultActive: tool.defaultActive,
+        });
       },
     };
     registerDesktopTools(registrar, runtime);
@@ -139,5 +147,6 @@ describe("desktop tool specs", () => {
       "skydive_clear_hud",
     ]);
     expect(registered.every((entry) => entry.executionMode === "sequential")).toBe(true);
+    expect(registered.every((entry) => entry.defaultActive === false)).toBe(true);
   });
 });

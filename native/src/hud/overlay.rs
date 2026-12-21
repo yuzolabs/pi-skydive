@@ -10,6 +10,7 @@ pub trait OverlayBackend: Send {
 mod platform {
     #![allow(non_snake_case)]
 
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, OnceLock};
@@ -193,10 +194,14 @@ mod platform {
         fn GetModuleHandleW(name: *const u16) -> Hinstance;
     }
 
-    static PAINT_LAYOUT: OnceLock<Mutex<Option<HudLayout>>> = OnceLock::new();
+    static PAINT_LAYOUTS: OnceLock<Mutex<HashMap<isize, HudLayout>>> = OnceLock::new();
 
-    fn paint_layout() -> &'static Mutex<Option<HudLayout>> {
-        PAINT_LAYOUT.get_or_init(|| Mutex::new(None))
+    fn paint_layouts() -> &'static Mutex<HashMap<isize, HudLayout>> {
+        PAINT_LAYOUTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn hwnd_key(hwnd: Hwnd) -> isize {
+        hwnd as usize as isize
     }
 
     fn wide_string(value: &str) -> Vec<u16> {
@@ -226,7 +231,10 @@ mod platform {
                 DeleteObject(key_brush);
             }
         }
-        let layout = paint_layout().lock().ok().and_then(|guard| guard.clone());
+        let layout = paint_layouts()
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&hwnd_key(hwnd)).cloned());
         let Some(layout) = layout else {
             return;
         };
@@ -442,10 +450,10 @@ mod platform {
 
     impl OverlayBackend for WindowsOverlay {
         fn show(&mut self, layout: &HudLayout) -> Result<(), String> {
-            if let Ok(mut guard) = paint_layout().lock() {
-                *guard = Some(layout.clone());
-            }
             let hwnd = self.hwnd as usize as Hwnd;
+            if let Ok(mut guard) = paint_layouts().lock() {
+                guard.insert(hwnd_key(hwnd), layout.clone());
+            }
             // SAFETY: `hwnd` is a valid overlay window and layout bounds are usable geometry.
             let ok = unsafe {
                 SetWindowPos(
@@ -470,10 +478,10 @@ mod platform {
         }
 
         fn hide(&mut self) -> Result<(), String> {
-            if let Ok(mut guard) = paint_layout().lock() {
-                *guard = None;
-            }
             let hwnd = self.hwnd as usize as Hwnd;
+            if let Ok(mut guard) = paint_layouts().lock() {
+                guard.remove(&hwnd_key(hwnd));
+            }
             // SAFETY: `hwnd` is a valid overlay window.
             unsafe {
                 ShowWindow(hwnd, SW_HIDE);
@@ -488,10 +496,10 @@ mod platform {
 
     impl Drop for WindowsOverlay {
         fn drop(&mut self) {
-            if let Ok(mut guard) = paint_layout().lock() {
-                *guard = None;
-            }
             let hwnd = self.hwnd as usize as Hwnd;
+            if let Ok(mut guard) = paint_layouts().lock() {
+                guard.remove(&hwnd_key(hwnd));
+            }
             // SAFETY: `hwnd` is a valid overlay window created by this value.
             unsafe {
                 DestroyWindow(hwnd);

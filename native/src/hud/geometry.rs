@@ -54,8 +54,8 @@ pub fn compute_layout(
     let label_width = label_size.0.max(1);
     let label_height = label_size.1.max(1);
 
-    let space_above = box_rect.y - visible_window.y;
-    let space_below = visible_window.bottom() - box_rect.bottom();
+    let space_above = box_rect.y - work_area.y;
+    let space_below = work_area.bottom() - box_rect.bottom();
     let place_above = space_above >= ARROW_GAP + label_height + 2 || space_above >= space_below;
 
     let (arrow_to, arrow_from, mut label_rect) = if place_above {
@@ -122,6 +122,7 @@ pub fn compute_layout(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudHideReason {
     TargetLost,
+    WindowResized,
     Cleared,
 }
 
@@ -138,6 +139,7 @@ pub struct HudModel {
     label_size: (i32, i32),
     visible: bool,
     last_layout: Option<HudLayout>,
+    last_window_size: Option<(i32, i32)>,
 }
 
 impl HudModel {
@@ -151,6 +153,7 @@ impl HudModel {
             label_size,
             visible: false,
             last_layout: None,
+            last_window_size: None,
         }
     }
 
@@ -167,12 +170,24 @@ impl HudModel {
             let was_visible = self.visible;
             self.visible = false;
             self.last_layout = None;
+            self.last_window_size = None;
             return if was_visible {
                 HudUpdate::Hidden(HudHideReason::TargetLost)
             } else {
                 HudUpdate::Unchanged
             };
         };
+        let size = (window.width, window.height);
+        if self
+            .last_window_size
+            .is_some_and(|previous| previous != size)
+        {
+            self.visible = false;
+            self.last_layout = None;
+            self.last_window_size = None;
+            return HudUpdate::Hidden(HudHideReason::WindowResized);
+        }
+        self.last_window_size = Some(size);
         let element = Rect::new(
             window.x + self.relative_element.x,
             window.y + self.relative_element.y,
@@ -198,6 +213,7 @@ impl HudModel {
         let was_visible = self.visible;
         self.visible = false;
         self.last_layout = None;
+        self.last_window_size = None;
         if was_visible {
             HudUpdate::Hidden(HudHideReason::Cleared)
         } else {
@@ -245,14 +261,41 @@ mod tests {
     fn falls_back_below_when_there_is_no_room_above() {
         let work_area = Rect::new(0, 0, 1920, 1040);
         let layout = compute_layout(
-            Rect::new(210, 110, 80, 30),
-            Rect::new(100, 100, 600, 400),
+            Rect::new(110, 10, 80, 30),
+            Rect::new(100, 0, 600, 400),
             work_area,
             "保存",
             (120, 32),
         );
         assert!(layout.arrow_from.y > layout.arrow_to.y);
         assert!(layout.label_rect.y >= layout.arrow_from.y);
+    }
+
+    #[test]
+    fn uses_work_area_space_for_label_placement() {
+        let work_area = Rect::new(0, 0, 1920, 1040);
+        let layout = compute_layout(
+            Rect::new(210, 110, 80, 30),
+            Rect::new(100, 100, 600, 400),
+            work_area,
+            "保存",
+            (120, 32),
+        );
+        assert!(layout.arrow_from.y < layout.arrow_to.y);
+        assert!(layout.label_rect.bottom() <= layout.arrow_from.y);
+    }
+
+    #[test]
+    fn invalidates_the_hud_when_the_window_resizes() {
+        let mut model = HudModel::new(spec(), label_size_for(&spec().label));
+        let work_area = Rect::new(0, 0, 1920, 1040);
+        assert!(matches!(
+            model.tick(Some(Rect::new(100, 100, 600, 400)), work_area),
+            HudUpdate::Redraw(_)
+        ));
+        let resized = model.tick(Some(Rect::new(100, 100, 800, 400)), work_area);
+        assert_eq!(resized, HudUpdate::Hidden(HudHideReason::WindowResized));
+        assert!(!model.is_visible());
     }
 
     #[test]

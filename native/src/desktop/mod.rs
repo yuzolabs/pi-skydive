@@ -132,14 +132,26 @@ pub fn scale_percent_from_dpi(dpi: u32) -> u32 {
     (scale_factor_from_dpi(dpi) * 100.0).round() as u32
 }
 
+#[allow(dead_code)]
 pub fn physical_to_logical(rect: Rect, dpi: u32) -> Rect {
+    physical_to_logical_in(rect, Rect::new(0, 0, 0, 0), dpi)
+}
+
+/// Converts physical pixels to logical pixels relative to the monitor origin.
+/// A global `x` or `y` must be offset by the containing monitor origin, not by `(0, 0)`.
+pub fn physical_to_logical_in(rect: Rect, monitor_bounds: Rect, dpi: u32) -> Rect {
     let scale = scale_factor_from_dpi(dpi);
     Rect::new(
-        (f64::from(rect.x) / scale).round() as i32,
-        (f64::from(rect.y) / scale).round() as i32,
+        monitor_bounds.x + ((f64::from(rect.x - monitor_bounds.x) / scale).round() as i32),
+        monitor_bounds.y + ((f64::from(rect.y - monitor_bounds.y) / scale).round() as i32),
         (f64::from(rect.width) / scale).round() as i32,
         (f64::from(rect.height) / scale).round() as i32,
     )
+}
+
+pub fn logical_bounds_for_window(window: &WindowInfo) -> Rect {
+    let monitor = monitor_bounds_for_window(window.hwnd).unwrap_or(Rect::new(0, 0, 0, 0));
+    physical_to_logical_in(window.bounds, monitor, window.dpi)
 }
 
 #[allow(dead_code)]
@@ -173,8 +185,8 @@ pub fn hwnd_from_target_id(target_id: &str) -> Option<i64> {
 
 #[cfg(windows)]
 pub use windows::{
-    capture_window, get_window, is_window, list_displays, list_windows, window_bounds,
-    work_area_for_window,
+    capture_window, get_window, init_process_dpi_awareness, is_window, list_displays, list_windows,
+    monitor_bounds_for_window, window_bounds, work_area_for_window,
 };
 
 #[cfg(not(windows))]
@@ -217,11 +229,20 @@ pub fn is_window(_hwnd: i64) -> bool {
     false
 }
 
+#[cfg(not(windows))]
+pub fn init_process_dpi_awareness() {}
+
+#[cfg(not(windows))]
+pub fn monitor_bounds_for_window(_hwnd: i64) -> Option<Rect> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         DisplayInfo, Rect, display_for_point, hwnd_from_target_id, logical_to_physical,
-        physical_to_logical, scale_factor_from_dpi, scale_percent_from_dpi, target_id_for_hwnd,
+        physical_to_logical, physical_to_logical_in, scale_factor_from_dpi, scale_percent_from_dpi,
+        target_id_for_hwnd,
     };
 
     #[test]
@@ -245,6 +266,12 @@ mod tests {
         let logical = physical_to_logical(physical, 144);
         assert_eq!(logical, Rect::new(100, 200, 300, 100));
         assert_eq!(logical_to_physical(logical, 144), physical);
+        let monitor = Rect::new(1920, -360, 1920, 1080);
+        let on_second = Rect::new(2560, 0, 300, 150);
+        assert_eq!(
+            physical_to_logical_in(on_second, monitor, 144),
+            Rect::new(1920 + 427, -120, 200, 100)
+        );
     }
 
     #[test]

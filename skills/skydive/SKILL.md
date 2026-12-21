@@ -1,6 +1,6 @@
 ---
 name: skydive
-description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doctor, settings）、IPC プロトコル、検証手順を案内する。`/skydive` や pi-skydive の操作・確認・状態診断を求められたときに使う。
+description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doctor, settings, windows, observe, show, hide, guide）、IPC プロトコル、検証手順を案内する。`/skydive` や pi-skydive の操作・確認・状態診断を求められたときに使う。
 ---
 
 # pi-skydive 拡張ガイド
@@ -14,14 +14,27 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 - `/skydive ping`: 接続中のヘルパーへ ping コマンドを送る。
 - `/skydive doctor`: 状態、セッション ID、ネイティブ版、バイナリパス、割り込み世代、最後の停止理由、プロトコルエラー数を表示する。
 - `/skydive settings`: 現在の設定を表示する（承認モードは `final_approval`、音声は `off` の表示のみ）。
+- `/skydive windows`: ウィンドウ一覧を取得する。
+- `/skydive observe <hwnd> [query] [--image]`: 指定ウィンドウを Cua Driver 経由の UI Automation で観察する。
+- `/skydive show <element_id|selector> [label]`: 指定要素に対してクリック透過 HUD（枠・矢印・ラベル）を表示する。
+- `/skydive hide`: 表示中の HUD を破棄する。
+- `/skydive guide <hwnd> <query>`: 指定ウィンドウ内の対象を観察し、HUD で案内する。
 
 ## 現在の機能範囲
 
-現在のネイティブヘルパーはモックである。実際のデスクトップ入力、画面観察、音声、HUD、専用ブラウザ、承認 UI は未実装。
+- ネイティブヘルパーは Windows のウィンドウ列挙、ディスプレイと DPI 情報、Cua Driver 経由の UI Automation 観察、クリック透過 HUD（枠・矢印・ラベル）を実装済み。HUD はウィンドウ移動に追従し、最小化・非表示・Cloaked・リサイズ・対象消失時は破棄する。
+- デスクトップ操作ツール（`skydive_windows`、`skydive_observe`、`skydive_show_hud`、`skydive_clear_hud`）は Pi に登録されるが `defaultActive: false` で、承認統合まで既定では有効にならない。実入力と外部送信はまだ有効にしていない。
+- 承認 UI、実入力、専用ブラウザ、音声統合は未接続。
 
 ## ネイティブバイナリの解決
 
-ネイティブ実行ファイルは環境変数 `SKYDIVE_NATIVE_BIN` で指定できる。未指定時は `native/target/release` または `native/target/debug` 配下の `pi-skydive-native` を使用する。
+ネイティブバイナリは次の順で解決する。
+
+1. 環境変数 `SKYDIVE_NATIVE_BIN` の上書き
+2. 検証済み同梱資産（manifest の `native-helper`）
+3. `native/target` の開発ビルド
+
+Cua Driver は環境変数 `SKYDIVE_CUA_DRIVER` または `CUA_DRIVER_PATH`、または実行ファイル隣接・`PATH` から解決する。版 `0.73.3` と環境変数 `SKYDIVE_CUA_DRIVER_SHA256`（64桁 hex）の一致を必須とする。
 
 ## IPC プロトコルと安全停止
 
@@ -45,3 +58,4 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 
 - `bun run verify:ipc`: IPC 往復を計測し、中央値が 50 ms 以下であることを確認する。
 - `bun run verify:pi-lifecycle`: 実際の Pi SDK と RPC を使って、`/reload`、終了、親 kill、通信断を確認する。
+- `bun run verify:desktop-hud`: `scripts/verify-desktop-hud.ts` を実行し、ウィンドウ列挙・観察・HUD 表示・クリック透過スタイル・観察から HUD 更新の中央値が 300 ms 以下であることを確認する。

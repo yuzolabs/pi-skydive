@@ -235,67 +235,70 @@ impl NativeSession {
             })
             .unwrap_or_default();
 
-        let switching_target = self.current_target_id.as_deref() != Some(target_id);
-        if switching_target
-            && self.current_target_id.is_some()
-            && permission_generation <= self.last_permission_generation
-        {
-            return vec![self.error_response(
-                &command_id,
-                "target_mismatch",
-                "target_id changed without a new approval generation",
-            )];
-        }
+        let target_scoped = matches!(kind, "observe" | "show_hud" | "clear_hud");
+        if target_scoped {
+            let switching_target = self.current_target_id.as_deref() != Some(target_id);
+            if switching_target
+                && self.current_target_id.is_some()
+                && permission_generation <= self.last_permission_generation
+            {
+                return vec![self.error_response(
+                    &command_id,
+                    "target_mismatch",
+                    "target_id changed without a new approval generation",
+                )];
+            }
 
-        let history = self.targets.get(target_id).cloned().unwrap_or_default();
-        let mut next_superseded = history.superseded_observations;
-        let mut next_current_observation = history.current_observation;
-        let mut next_max_version = history.max_version;
-        if next_max_version.is_some_and(|max_version| target_version < max_version) {
-            return vec![self.error_response(
-                &command_id,
-                "stale_target",
-                "target_version is older than the current target",
-            )];
-        }
-        if next_superseded.contains(observation_id) {
-            return vec![self.error_response(
-                &command_id,
-                "stale_observation",
-                "observation_id was superseded by a newer observation",
-            )];
-        }
-        let version_advanced = next_max_version.is_none_or(|version| target_version > version);
-        if version_advanced {
-            if next_current_observation.as_deref() == Some(observation_id) {
+            let history = self.targets.get(target_id).cloned().unwrap_or_default();
+            let mut next_superseded = history.superseded_observations;
+            let mut next_current_observation = history.current_observation;
+            let mut next_max_version = history.max_version;
+            if next_max_version.is_some_and(|max_version| target_version < max_version) {
+                return vec![self.error_response(
+                    &command_id,
+                    "stale_target",
+                    "target_version is older than the current target",
+                )];
+            }
+            if next_superseded.contains(observation_id) {
                 return vec![self.error_response(
                     &command_id,
                     "stale_observation",
-                    "observation_id was already used for an older target version",
+                    "observation_id was superseded by a newer observation",
                 )];
             }
-            if let Some(previous_observation) = next_current_observation.take() {
-                next_superseded.insert(previous_observation);
+            let version_advanced = next_max_version.is_none_or(|version| target_version > version);
+            if version_advanced {
+                if next_current_observation.as_deref() == Some(observation_id) {
+                    return vec![self.error_response(
+                        &command_id,
+                        "stale_observation",
+                        "observation_id was already used for an older target version",
+                    )];
+                }
+                if let Some(previous_observation) = next_current_observation.take() {
+                    next_superseded.insert(previous_observation);
+                }
+                next_max_version = Some(target_version);
+                next_current_observation = Some(observation_id.to_string());
+            } else if next_current_observation.as_deref() != Some(observation_id) {
+                if let Some(previous_observation) = next_current_observation.take() {
+                    next_superseded.insert(previous_observation);
+                }
+                next_current_observation = Some(observation_id.to_string());
             }
-            next_max_version = Some(target_version);
-            next_current_observation = Some(observation_id.to_string());
-        } else if next_current_observation.as_deref() != Some(observation_id) {
-            if let Some(previous_observation) = next_current_observation.take() {
-                next_superseded.insert(previous_observation);
-            }
-            next_current_observation = Some(observation_id.to_string());
-        }
 
+            self.current_target_id = Some(target_id.to_string());
+            self.targets.insert(
+                target_id.to_string(),
+                TargetHistory {
+                    max_version: next_max_version,
+                    current_observation: next_current_observation,
+                    superseded_observations: next_superseded,
+                },
+            );
+        }
         self.last_permission_generation = permission_generation;
-        self.current_target_id = Some(target_id.to_string());
-        self.targets.insert(
-            target_id.to_string(),
-            TargetHistory {
-                max_version: next_max_version,
-                current_observation: next_current_observation,
-                superseded_observations: next_superseded,
-            },
-        );
         self.seen_commands.insert(command_id.clone());
 
         match kind {
@@ -680,38 +683,40 @@ mod tests {
         session.handle_line(&hello());
         assert_eq!(
             string_field(
-                &parse_line(&session.handle_line(&command("c1", "s1", 0, 1, "o1", "ping"))[0].line),
+                &parse_line(
+                    &session.handle_line(&command("c1", "s1", 0, 1, "o1", "clear_hud"))[0].line
+                ),
                 "status"
             ),
             Some("ok")
         );
-        let duplicate = session.handle_line(&command("c1", "s1", 0, 1, "o1", "ping"));
+        let duplicate = session.handle_line(&command("c1", "s1", 0, 1, "o1", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&duplicate[0].line), "error_code"),
             Some("duplicate_command")
         );
-        let mismatch = session.handle_line(&command("c2", "s2", 0, 1, "o1", "ping"));
+        let mismatch = session.handle_line(&command("c2", "s2", 0, 1, "o1", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&mismatch[0].line), "error_code"),
             Some("session_mismatch")
         );
-        let stale_target = session.handle_line(&command("c3", "s1", 0, 0, "o1", "ping"));
+        let stale_target = session.handle_line(&command("c3", "s1", 0, 0, "o1", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&stale_target[0].line), "error_code"),
             Some("stale_target")
         );
-        let reobserved = session.handle_line(&command("c4", "s1", 0, 1, "o2", "ping"));
+        let reobserved = session.handle_line(&command("c4", "s1", 0, 1, "o2", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&reobserved[0].line), "status"),
             Some("ok")
         );
-        let old_observation = session.handle_line(&command("c4c", "s1", 0, 1, "o1", "ping"));
+        let old_observation = session.handle_line(&command("c4c", "s1", 0, 1, "o1", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&old_observation[0].line), "error_code"),
             Some("stale_observation")
         );
         let _ = session.handle_line(&command("c5", "s1", 0, 1, "o2", "mock_stop"));
-        let stopped = session.handle_line(&command("c6", "s1", 0, 1, "o2", "ping"));
+        let stopped = session.handle_line(&command("c6", "s1", 0, 1, "o2", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&stopped[0].line), "error_code"),
             Some("stopped")
@@ -723,58 +728,61 @@ mod tests {
         let mut session = NativeSession::new();
         session.handle_line(&hello());
         let missing_target =
-            session.handle_line(&command_with("c1", "s1", "", 0, 0, 1, "o1", "ping"));
+            session.handle_line(&command_with("c1", "s1", "", 0, 0, 1, "o1", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&missing_target[0].line), "error_code"),
             Some("invalid_message")
         );
-        let approved = session.handle_line(&command_with("c2", "s1", "t1", 0, 2, 5, "o5", "ping"));
+        let approved =
+            session.handle_line(&command_with("c2", "s1", "t1", 0, 2, 5, "o5", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&approved[0].line), "status"),
             Some("ok")
         );
         let stale_permission =
-            session.handle_line(&command_with("c3", "s1", "t1", 0, 1, 5, "o5", "ping"));
+            session.handle_line(&command_with("c3", "s1", "t1", 0, 1, 5, "o5", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&stale_permission[0].line), "error_code"),
             Some("stale_permission_generation")
         );
-        let switched = session.handle_line(&command_with("c4", "s1", "t2", 0, 3, 1, "o6", "ping"));
+        let switched =
+            session.handle_line(&command_with("c4", "s1", "t2", 0, 3, 1, "o6", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&switched[0].line), "status"),
             Some("ok")
         );
         let late_same_generation =
-            session.handle_line(&command_with("c5", "s1", "t1", 0, 3, 0, "o1", "ping"));
+            session.handle_line(&command_with("c5", "s1", "t1", 0, 3, 0, "o1", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&late_same_generation[0].line), "error_code"),
             Some("target_mismatch")
         );
         let late_old_generation =
-            session.handle_line(&command_with("c6", "s1", "t1", 0, 0, 0, "o1", "ping"));
+            session.handle_line(&command_with("c6", "s1", "t1", 0, 0, 0, "o1", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&late_old_generation[0].line), "error_code"),
             Some("stale_permission_generation")
         );
-        let returned = session.handle_line(&command_with("c7", "s1", "t1", 0, 4, 5, "o7", "ping"));
+        let returned =
+            session.handle_line(&command_with("c7", "s1", "t1", 0, 4, 5, "o7", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&returned[0].line), "status"),
             Some("ok")
         );
         let old_version =
-            session.handle_line(&command_with("c8", "s1", "t1", 0, 4, 4, "o8", "ping"));
+            session.handle_line(&command_with("c8", "s1", "t1", 0, 4, 4, "o8", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&old_version[0].line), "error_code"),
             Some("stale_target")
         );
         let old_observation =
-            session.handle_line(&command_with("c9", "s1", "t1", 0, 4, 5, "o5", "ping"));
+            session.handle_line(&command_with("c9", "s1", "t1", 0, 4, 5, "o5", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&old_observation[0].line), "error_code"),
             Some("stale_observation")
         );
         let stale_other_target =
-            session.handle_line(&command_with("c10", "s1", "t2", 0, 4, 0, "o6", "ping"));
+            session.handle_line(&command_with("c10", "s1", "t2", 0, 4, 0, "o6", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&stale_other_target[0].line), "error_code"),
             Some("target_mismatch")
@@ -785,30 +793,32 @@ mod tests {
     fn rejected_commands_do_not_mutate_session_state() {
         let mut session = NativeSession::new();
         session.handle_line(&hello());
-        let first = session.handle_line(&command_with("c1", "s1", "t1", 0, 0, 1, "o1", "ping"));
+        let first =
+            session.handle_line(&command_with("c1", "s1", "t1", 0, 0, 1, "o1", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&first[0].line), "status"),
             Some("ok")
         );
         let reobserved =
-            session.handle_line(&command_with("c2", "s1", "t1", 0, 0, 1, "o2", "ping"));
+            session.handle_line(&command_with("c2", "s1", "t1", 0, 0, 1, "o2", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&reobserved[0].line), "status"),
             Some("ok")
         );
-        let rejected = session.handle_line(&command_with("c3", "s1", "t1", 0, 9, 2, "o1", "ping"));
+        let rejected =
+            session.handle_line(&command_with("c3", "s1", "t1", 0, 9, 2, "o1", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&rejected[0].line), "error_code"),
             Some("stale_observation")
         );
         let still_valid =
-            session.handle_line(&command_with("c4", "s1", "t1", 0, 0, 1, "o2", "ping"));
+            session.handle_line(&command_with("c4", "s1", "t1", 0, 0, 1, "o2", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&still_valid[0].line), "status"),
             Some("ok")
         );
         let next_version =
-            session.handle_line(&command_with("c5", "s1", "t1", 0, 0, 2, "o3", "ping"));
+            session.handle_line(&command_with("c5", "s1", "t1", 0, 0, 2, "o3", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&next_version[0].line), "status"),
             Some("ok")
@@ -820,10 +830,33 @@ mod tests {
             Some("invalid_message")
         );
         let after_invalid_kind =
-            session.handle_line(&command_with("c7", "s1", "t1", 0, 0, 2, "o3", "ping"));
+            session.handle_line(&command_with("c7", "s1", "t1", 0, 0, 2, "o3", "clear_hud"));
         assert_eq!(
             string_field(&parse_line(&after_invalid_kind[0].line), "status"),
             Some("ok")
+        );
+    }
+
+    #[test]
+    fn target_independent_commands_do_not_record_target_state() {
+        let mut session = NativeSession::new();
+        session.handle_line(&hello());
+        let ping = session.handle_line(&command_with("c1", "s1", "t1", 0, 0, 1, "o1", "ping"));
+        assert_eq!(
+            string_field(&parse_line(&ping[0].line), "status"),
+            Some("ok")
+        );
+        let first_target =
+            session.handle_line(&command_with("c2", "s1", "t2", 0, 0, 1, "o2", "clear_hud"));
+        assert_eq!(
+            string_field(&parse_line(&first_target[0].line), "status"),
+            Some("ok")
+        );
+        let switched =
+            session.handle_line(&command_with("c3", "s1", "t3", 0, 0, 1, "o3", "clear_hud"));
+        assert_eq!(
+            string_field(&parse_line(&switched[0].line), "error_code"),
+            Some("target_mismatch")
         );
     }
 

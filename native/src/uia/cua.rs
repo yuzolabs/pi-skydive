@@ -10,7 +10,8 @@ use crate::desktop::Rect;
 use crate::ipc::json::{JsonObject, JsonValue, object_to_json, parse_object, value_to_json};
 use crate::uia::element::UiElement;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(2000);
+const CUA_DRIVER_VERSION: &str = "0.73.3";
 
 pub struct CuaDriver {
     child: Child,
@@ -24,6 +25,7 @@ impl CuaDriver {
         let path = find_cua_driver().ok_or_else(|| {
             "cua-driver executable was not found; set SKYDIVE_CUA_DRIVER".to_string()
         })?;
+        verify_driver_hash(&path)?;
         let mut child = Command::new(&path)
             .args(["mcp", "--direct", "--embedded"])
             .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false")
@@ -92,7 +94,22 @@ impl CuaDriver {
                 ])),
             ),
         ]));
-        let _ = self.request("initialize", params)?;
+        let result = self.request("initialize", params)?;
+        let version = match &result {
+            JsonValue::Object(root) => match root.get("serverInfo") {
+                Some(JsonValue::Object(info)) => match info.get("version") {
+                    Some(JsonValue::String(value)) => value.clone(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        if version != CUA_DRIVER_VERSION {
+            return Err(format!(
+                "cua-driver version {version:?} is not supported; expected {CUA_DRIVER_VERSION}"
+            ));
+        }
         let notification = object_to_json(&[
             ("jsonrpc", JsonValue::String("2.0".to_string())),
             (
@@ -184,7 +201,7 @@ impl CuaDriver {
         );
         arguments.insert("include_screenshot".to_string(), JsonValue::Bool(false));
         arguments.insert("max_elements".to_string(), JsonValue::Integer(max_elements));
-        arguments.insert("timeout_ms".to_string(), JsonValue::Integer(3000));
+        arguments.insert("timeout_ms".to_string(), JsonValue::Integer(1500));
         arguments.insert("full_output".to_string(), JsonValue::Bool(true));
         let content = self.call_tool("get_window_state", arguments)?;
         let Some(JsonValue::Array(elements)) = content.get("elements") else {
@@ -307,6 +324,28 @@ pub fn find_cua_driver() -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn verify_driver_hash(path: &std::path::Path) -> Result<(), String> {
+    let expected = env::var("SKYDIVE_CUA_DRIVER_SHA256")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            "cua-driver SHA-256 is not pinned; set SKYDIVE_CUA_DRIVER_SHA256".to_string()
+        })?;
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("SKYDIVE_CUA_DRIVER_SHA256 must be 64 hex characters".to_string());
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|error| format!("cannot read cua-driver at {}: {error}", path.display()))?;
+    let actual = crate::uia::sha256::sha256_hex(&bytes);
+    if actual != expected {
+        return Err(format!(
+            "cua-driver hash mismatch: expected {expected}, got {actual}"
+        ));
+    }
+    Ok(())
 }
 
 fn string_field<'a>(object: &'a JsonObject, key: &str) -> Option<&'a str> {

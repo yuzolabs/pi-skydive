@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::desktop::{Rect, WindowInfo, physical_to_logical, scale_percent_from_dpi};
+use crate::desktop::{Rect, WindowInfo, logical_bounds_for_window, scale_percent_from_dpi};
 use crate::ipc::json::{JsonObject, JsonValue};
 use crate::uia::cua;
 use crate::uia::element::UiElement;
@@ -24,6 +24,7 @@ pub struct Observation {
     pub window: WindowInfo,
     pub elements: Vec<UiElement>,
     pub uia_source: String,
+    pub uia_error: Option<String>,
     pub image: Option<CapturedImageInfo>,
 }
 
@@ -68,6 +69,9 @@ impl Observation {
             "uia_source".to_string(),
             JsonValue::String(self.uia_source.clone()),
         );
+        if let Some(error) = &self.uia_error {
+            object.insert("uia_error".to_string(), JsonValue::String(error.clone()));
+        }
         object.insert("window".to_string(), window_to_json(&self.window));
         object.insert(
             "elements".to_string(),
@@ -114,7 +118,7 @@ pub fn window_to_json(window: &WindowInfo) -> JsonValue {
         ("bounds".to_string(), rect_to_json(&window.bounds)),
         (
             "logical_bounds".to_string(),
-            rect_to_json(&physical_to_logical(window.bounds, window.dpi)),
+            rect_to_json(&logical_bounds_for_window(window)),
         ),
         ("dpi".to_string(), JsonValue::Integer(i64::from(window.dpi))),
         (
@@ -198,10 +202,14 @@ pub fn observe(
     } else {
         None
     };
-    let (elements, uia_source) =
+    let (elements, uia_source, uia_error) =
         match cua::with_driver(|driver| driver.window_elements(window.pid, hwnd, 300)) {
-            Ok(elements) => (elements, "cua-driver".to_string()),
-            Err(_) => (Vec::new(), "cua-driver-unavailable".to_string()),
+            Ok(elements) => (elements, "cua-driver".to_string(), None),
+            Err(message) => (
+                Vec::new(),
+                "cua-driver-unavailable".to_string(),
+                Some(message),
+            ),
         };
     let elements: Vec<UiElement> = match query {
         Some(value) if !value.trim().is_empty() => elements
@@ -212,12 +220,7 @@ pub fn observe(
     };
     let image = captured.map(|captured| {
         let byte_length = captured.pixels.len();
-        let pixel_count = captured.width as usize * captured.height as usize;
-        let data_base64 = if pixel_count <= 2_000_000 {
-            Some(captured.base64_bmp())
-        } else {
-            None
-        };
+        let data_base64 = Some(captured.base64_bmp());
         CapturedImageInfo {
             width: captured.width,
             height: captured.height,
@@ -234,6 +237,7 @@ pub fn observe(
         window,
         elements,
         uia_source,
+        uia_error,
         image,
     })
 }
@@ -298,6 +302,7 @@ mod tests {
                 class_name: None,
             }],
             uia_source: "cua-driver".to_string(),
+            uia_error: None,
             image: None,
         }
     }

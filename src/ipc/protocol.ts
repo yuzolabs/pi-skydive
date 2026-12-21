@@ -137,6 +137,7 @@ export const ObservationDataSchema = Type.Object({
   target_version: Type.Integer(),
   captured_at_ms: Type.Integer(),
   uia_source: Type.String(),
+  uia_error: Type.Optional(Type.String()),
   window: WindowInfoSchema,
   elements: Type.Array(UiElementSchema),
   image: Type.Optional(ObservationImageSchema),
