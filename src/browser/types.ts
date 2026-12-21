@@ -51,17 +51,85 @@ export interface FormField {
   readonly options?: readonly string[];
 }
 
-export interface FormFillRequest {
+export interface OperationAuthorizationFields {
+  readonly important?: boolean;
+  readonly draft?: boolean;
+  readonly guidanceOnly?: boolean;
+  readonly detail?: string;
+}
+
+export interface FormFillRequest extends OperationAuthorizationFields {
   readonly tabId: string;
   readonly fieldId: string;
   readonly value: string;
+  readonly sceneRevision: number;
 }
 
-export interface FileUploadRequest {
+export interface FileUploadRequest extends OperationAuthorizationFields {
   readonly tabId: string;
   readonly fieldId: string;
   readonly filePath: string;
+  readonly sceneRevision: number;
 }
+
+export interface FormCheckRequest extends OperationAuthorizationFields {
+  readonly tabId: string;
+  readonly fieldId: string;
+  readonly checked: boolean;
+  readonly sceneRevision: number;
+}
+
+export interface FormSelectRequest extends OperationAuthorizationFields {
+  readonly tabId: string;
+  readonly fieldId: string;
+  readonly value: string;
+  readonly sceneRevision: number;
+}
+
+export interface ElementClickRequest extends OperationAuthorizationFields {
+  readonly tabId: string;
+  readonly nodeId: string;
+  readonly sceneRevision: number;
+  readonly button?: "left" | "right" | "middle";
+  readonly count?: 1 | 2 | 3;
+}
+
+export class StaleElementError extends Error {
+  constructor(message = "element reference is stale") {
+    super(message);
+    this.name = "StaleElementError";
+  }
+}
+
+export type BrowserActionKind =
+  | "navigate"
+  | "open_tab"
+  | "close_tab"
+  | "activate_tab"
+  | "click"
+  | "fill"
+  | "check"
+  | "select"
+  | "upload"
+  | "download_cancel";
+
+export interface BrowserAuthorizationRequest {
+  readonly action: BrowserActionKind;
+  readonly tab: TabInfo | null;
+  readonly url?: string;
+  readonly external: boolean;
+  readonly important: boolean;
+  readonly draft?: boolean;
+  readonly guidanceOnly?: boolean;
+  readonly detail?: string;
+}
+
+export type BrowserAuthorizationDecision =
+  { readonly kind: "allow" } | { readonly kind: "blocked"; readonly reason: string };
+
+export type BrowserAuthorizer = (
+  request: BrowserAuthorizationRequest,
+) => Promise<BrowserAuthorizationDecision>;
 
 export type DownloadState = "started" | "completed" | "cancelled" | "failed";
 
@@ -77,6 +145,8 @@ export type BrowserBlockReason =
   | "not_running"
   | "stopped"
   | "input_disabled"
+  | "authorization_denied"
+  | "stale_element"
   | "invalid_url"
   | "unsupported_scheme"
   | "external_target_not_allowed"
