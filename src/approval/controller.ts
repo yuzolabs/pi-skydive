@@ -146,6 +146,9 @@ export class ApprovalController {
     if (request.guidanceOnly) {
       return { kind: "deny", reason: "guidance_only_no_input" };
     }
+    if (request.kind === "send" && request.draft) {
+      return { kind: "deny", reason: "draft_send_not_allowed" };
+    }
     const expansion = this.isTargetExpansion(request.target);
     if (request.origin === "screen_text" && (expansion || !request.withinRequestScope)) {
       return { kind: "deny", reason: "screen_content_cannot_expand_scope" };
@@ -172,9 +175,6 @@ export class ApprovalController {
       return { kind: "allow" };
     }
     if (this.mode === "full" && request.withinRequestScope) {
-      if (request.kind === "send" && request.draft) {
-        return { kind: "require_operation_approval", reason: "draft_send_requires_approval" };
-      }
       return { kind: "allow" };
     }
     if (this.mode === "final") {
@@ -193,6 +193,9 @@ export class ApprovalController {
     }
     if (request.guidanceOnly) {
       return { kind: "rejected", reason: "guidance_only_no_input" };
+    }
+    if (request.kind === "send" && request.draft) {
+      return { kind: "rejected", reason: "draft_send_not_allowed" };
     }
     if (request.origin === "screen_text" && this.isTargetExpansion(request.target)) {
       return { kind: "rejected", reason: "screen_content_cannot_expand_target" };

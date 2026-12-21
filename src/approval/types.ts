@@ -41,13 +41,11 @@ export type OperationDenyReason =
   | "no_active_session"
   | "session_stopped"
   | "screen_content_cannot_expand_scope"
-  | "guidance_only_no_input";
+  | "guidance_only_no_input"
+  | "draft_send_not_allowed";
 
 export type OperationApprovalReason =
-  | "important_operation"
-  | "unknown_impact"
-  | "outside_request_scope"
-  | "draft_send_requires_approval";
+  "important_operation" | "unknown_impact" | "outside_request_scope";
 
 export type ReconfirmationReason = "new_target_in_final_mode" | "unrelated_existing_screen";
 
@@ -70,6 +68,7 @@ export type ApprovalRejectionReason =
   | "no_active_session"
   | "session_stopped"
   | "guidance_only_no_input"
+  | "draft_send_not_allowed"
   | "user_declined";
 
 export type ApprovalOutcome =

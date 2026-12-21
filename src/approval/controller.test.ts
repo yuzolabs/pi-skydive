@@ -143,21 +143,22 @@ describe("ApprovalController operation decisions", () => {
     });
   });
 
-  test("never auto-allows sending a draft request in full mode", () => {
+  test("never allows sending a draft request in any mode", () => {
     const controller = startedController();
     controller.setMode("full", "user_key");
     expect(controller.evaluateOperation(request("send", { draft: true }))).toEqual({
-      kind: "require_operation_approval",
-      reason: "draft_send_requires_approval",
+      kind: "deny",
+      reason: "draft_send_not_allowed",
     });
     expect(controller.evaluateOperation(request("send", { draft: false }))).toEqual({
       kind: "allow",
     });
     expect(
       controller.evaluateOperation(request("send", { draft: true, withinRequestScope: false })),
-    ).toEqual({
-      kind: "require_operation_approval",
-      reason: "outside_request_scope",
+    ).toEqual({ kind: "deny", reason: "draft_send_not_allowed" });
+    expect(controller.approveOperation(request("send", { draft: true }), "user_key")).toEqual({
+      kind: "rejected",
+      reason: "draft_send_not_allowed",
     });
   });
 
