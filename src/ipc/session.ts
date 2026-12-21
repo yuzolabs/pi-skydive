@@ -58,7 +58,7 @@ export type CommandResult =
   | {
       commandId: string;
       status: "ok";
-      kind: "ping" | "show_hud" | "clear_hud" | "mock_stop" | "shutdown";
+      kind: "ping" | "show_hud" | "clear_hud" | "emergency_stop" | "shutdown";
     };
 
 export interface IpcSessionOptions {
@@ -112,6 +112,10 @@ export class IpcSession {
 
   get state(): SessionState {
     return this.sessionState;
+  }
+
+  get sessionId(): string {
+    return this.options.sessionId;
   }
 
   get currentInterruptGeneration(): number {

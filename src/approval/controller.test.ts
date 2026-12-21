@@ -191,6 +191,18 @@ describe("ApprovalController operation decisions", () => {
       "user_key",
     );
     expect(approval.kind).toBe("granted");
+    if (approval.kind !== "granted") {
+      return;
+    }
+    expect(controller.evaluateOperation(request("normal", { target: newTarget }))).toEqual({
+      kind: "require_reconfirmation",
+      reason: "new_target_in_final_mode",
+      requiresOperationApproval: true,
+      requiresSendPermission: true,
+    });
+    expect(
+      controller.authorizeOperation(request("normal", { target: newTarget }), approval.grant),
+    ).toBe(true);
     expect(controller.evaluateOperation(request("normal", { target: newTarget }))).toEqual({
       kind: "allow",
     });

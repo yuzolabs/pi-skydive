@@ -48,12 +48,12 @@ async function main(): Promise<number> {
       console.error(`ipc round trip median ${roundTrip} ms exceeds the 50 ms limit`);
       return 1;
     }
-    await session.sendCommand({ commandId: randomUUID(), kind: "mock_stop" });
+    await session.sendCommand({ commandId: randomUUID(), kind: "emergency_stop" });
     console.log(
       `stop applied: reason=${session.lastStop?.reason} generation=${session.currentInterruptGeneration}`,
     );
     if (session.state !== "stopped") {
-      console.error("session did not stop after mock_stop");
+      console.error("session did not stop after emergency_stop");
       return 1;
     }
     console.log(`OK ipc verified under ${repositoryRoot()}`);

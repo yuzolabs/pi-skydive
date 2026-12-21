@@ -1,3 +1,8 @@
+export type StopReason =
+  "speech_started" | "physical_takeover" | "emergency_stop" | "transport_closed" | "user_stop";
+
+export type StopListener = (reason: StopReason, generation: number) => void;
+
 export class StopRequestedError extends Error {
   constructor() {
     super("operation stopped");
@@ -7,30 +12,46 @@ export class StopRequestedError extends Error {
 
 export class StopController {
   private stopped = false;
-  private readonly listeners = new Set<() => void>();
+  private reason: StopReason | null = null;
+  private generation = 0;
+  private readonly listeners = new Set<StopListener>();
 
   get isStopped(): boolean {
     return this.stopped;
   }
 
-  stop(): void {
-    if (this.stopped) {
-      return;
-    }
-    this.stopped = true;
-    const listeners = [...this.listeners];
-    this.listeners.clear();
-    for (const listener of listeners) {
-      listener();
-    }
+  get stopReason(): StopReason | null {
+    return this.reason;
   }
 
-  onStop(listener: () => void): () => void {
+  get interruptGeneration(): number {
+    return this.generation;
+  }
+
+  stop(reason: StopReason = "emergency_stop"): number {
     if (this.stopped) {
-      listener();
-      return () => {};
+      return this.generation;
     }
+    this.stopped = true;
+    this.reason = reason;
+    this.generation += 1;
+    const listeners = [...this.listeners];
+    for (const listener of listeners) {
+      listener(reason, this.generation);
+    }
+    return this.generation;
+  }
+
+  reset(): void {
+    this.stopped = false;
+    this.reason = null;
+  }
+
+  onStop(listener: StopListener): () => void {
     this.listeners.add(listener);
+    if (this.stopped) {
+      listener(this.reason ?? "emergency_stop", this.generation);
+    }
     return () => {
       this.listeners.delete(listener);
     };
@@ -40,6 +61,23 @@ export class StopController {
     if (this.stopped) {
       throw new StopRequestedError();
     }
+  }
+}
+
+export async function awaitWithStop<T>(promise: Promise<T>, stop: StopController): Promise<T> {
+  void promise.catch(() => undefined);
+  let unsubscribe: () => void = () => {};
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        unsubscribe = stop.onStop(() => {
+          reject(new StopRequestedError());
+        });
+      }),
+    ]);
+  } finally {
+    unsubscribe();
   }
 }
 
