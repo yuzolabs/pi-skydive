@@ -48,7 +48,8 @@
     "verify:operation": "bun scripts/verify-operation.ts",
     "verify:pi-lifecycle": "bun scripts/verify-pi-lifecycle.ts",
     "verify:release-policy": "bun scripts/verify-release-policy.ts",
-    "verify:voice-offline": "bun scripts/verify-voice-offline.ts"
+    "verify:voice-offline": "bun scripts/verify-voice-offline.ts",
+    "verify:voice": "bun scripts/verify-voice.ts"
   },
   "trustedDependencies": [],
   "dependencies": {

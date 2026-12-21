@@ -3,8 +3,14 @@ import type { ApprovalPromptUi } from "./approval/prompt";
 import type { SendDestination } from "./approval/types";
 import { handleSkydiveCommand } from "./commands/skydive";
 import { type AssertInstallationOptions, assertInstallationIntact } from "./integrity/startup";
+import { errorMessage } from "./runtime/errors";
 import { SkydiveRuntime } from "./runtime/skydive";
 import { registerDesktopTools } from "./tools/register";
+import {
+  extractAssistantText,
+  sanitizeVoiceInstruction,
+  truncateForSpeech,
+} from "./voice/instruction";
 
 export const PACKAGE_NAME = "pi-skydive";
 
@@ -47,6 +53,21 @@ export function registerExtension(
 ): SkydiveRuntime {
   assertInstallationIntact(options);
   const runtime = new SkydiveRuntime();
+  runtime.setVoiceInstructionHandler((text, generation) => {
+    if (generation !== runtime.voiceGeneration) {
+      return false;
+    }
+    const instruction = sanitizeVoiceInstruction(text);
+    if (instruction === null) {
+      runtime.notifyUser({
+        message: "Skydive ignored voice input that was empty or started with a slash command",
+        level: "warning",
+      });
+      return false;
+    }
+    pi.sendUserMessage(instruction, { expandPromptTemplates: false });
+    return true;
+  });
   pi.registerCommand("skydive", {
     description: "Control the pi-skydive native helper",
     handler: async (args, ctx) => {
@@ -78,6 +99,43 @@ export function registerExtension(
     runtime.setDestination(destinationFromModel(ctx.model));
     const filtered = runtime.filterContextMessages(event.messages);
     return filtered === undefined ? undefined : { messages: [...filtered.messages] };
+  });
+  pi.on("agent_end", async (event) => {
+    const messages = event.messages ?? [];
+    let text: string | null = null;
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message === undefined) {
+        continue;
+      }
+      const role = (message as { role?: unknown }).role;
+      if (role === "assistant") {
+        text = extractAssistantText(message);
+        break;
+      }
+    }
+    const state = runtime.voiceState;
+    if (state !== "listening" && state !== "executing") {
+      return;
+    }
+    if (text === null) {
+      runtime.notifyVoiceTurnCompleted();
+      return;
+    }
+    const spoken = truncateForSpeech(text);
+    if (spoken.length === 0) {
+      runtime.notifyVoiceTurnCompleted();
+      return;
+    }
+    try {
+      await runtime.speak(spoken, runtime.voiceSettings().outputLanguage);
+    } catch (error) {
+      runtime.notifyVoiceTurnCompleted();
+      runtime.notifyUser({
+        message: `Skydive speech failed: ${errorMessage(error)}`,
+        level: "warning",
+      });
+    }
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     runtime.setNotify(notifyFromContext(ctx));

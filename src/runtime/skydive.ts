@@ -40,6 +40,7 @@ import {
   type VoiceSessionState,
   VoiceUtteranceGenerations,
 } from "../voice/interruption";
+import { resolveSpeechConfigFromEnvironment } from "../voice/speech-config";
 import {
   type BrowserActInput,
   type BrowserObserveInput,
@@ -173,6 +174,11 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
   private interruptedTargetHwnd: number | null = null;
   private lastBrowserTabId: string | null = null;
   private interruptedBrowserTabId: string | null = null;
+  private speechConfig: SpeechConfigureInput = {};
+  private voiceOutputLanguage: "ja" | "en" = "ja";
+  private voiceDeviceId: string | null = null;
+  private readonly voiceAecEnabled = true;
+  private voiceInstructionHandler: ((text: string, generation: number) => boolean) | null = null;
   readonly approvals = new ApprovalController();
 
   constructor(
@@ -365,7 +371,109 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     this.voiceController.turnCompleted();
   }
 
+  voiceSettings(): {
+    readonly outputLanguage: "ja" | "en";
+    readonly deviceId: string | null;
+    readonly aecEnabled: boolean;
+  } {
+    return {
+      outputLanguage: this.voiceOutputLanguage,
+      deviceId: this.voiceDeviceId,
+      aecEnabled: this.voiceAecEnabled,
+    };
+  }
+
+  setVoiceInstructionHandler(
+    handler: ((text: string, generation: number) => boolean) | null,
+  ): void {
+    this.voiceInstructionHandler = handler;
+  }
+
+  async startVoiceMode(): Promise<{
+    readonly voice: VoiceStatusData;
+    readonly speech: SpeechStatusData;
+  }> {
+    if (this.stopController.isStopped) {
+      throw new IpcError("stopped", "operations are stopped; run /skydive start to resume");
+    }
+    const assetConfig = resolveSpeechConfigFromEnvironment();
+    if (assetConfig !== null) {
+      await this.configureSpeech({ ...assetConfig, outputLanguage: this.voiceOutputLanguage });
+    } else {
+      await this.configureSpeech({ outputLanguage: this.voiceOutputLanguage });
+    }
+    const voice = await this.startVoiceCapture({
+      ...(this.voiceDeviceId === null ? {} : { deviceId: this.voiceDeviceId }),
+      aecEnabled: this.voiceAecEnabled,
+    });
+    const speech = await this.speechStatus();
+    return { voice, speech };
+  }
+
+  async stopVoiceMode(): Promise<VoiceStatusData> {
+    return this.stopVoiceCapture();
+  }
+
+  async voiceModeStatus(): Promise<{
+    readonly voice: VoiceStatusData;
+    readonly speech: SpeechStatusData;
+  }> {
+    const localVoice: VoiceStatusData = { active: false, speaking: false };
+    const localSpeech: SpeechStatusData = {
+      recognition_ready: false,
+      synthesis_ready: false,
+      output_language: this.voiceOutputLanguage,
+      playback_active: false,
+    };
+    const session = this.session;
+    if (session === null || session.state !== "ready") {
+      return { voice: localVoice, speech: localSpeech };
+    }
+    let voice = localVoice;
+    let speech = localSpeech;
+    try {
+      voice = await this.voiceCaptureStatus();
+    } catch {
+      voice = localVoice;
+    }
+    try {
+      speech = await this.speechStatus();
+    } catch {
+      speech = localSpeech;
+    }
+    return { voice, speech };
+  }
+
+  async setVoiceOutputLanguage(language: "ja" | "en"): Promise<SpeechStatusData | null> {
+    this.voiceOutputLanguage = language;
+    this.speechConfig = { ...this.speechConfig, outputLanguage: language };
+    const session = this.session;
+    if (session === null || session.state !== "ready") {
+      return null;
+    }
+    return this.configureSpeech({ outputLanguage: language });
+  }
+
+  async setVoiceDevice(deviceId: string | null): Promise<VoiceStatusData | null> {
+    const devices = await this.listAudioDevices();
+    if (deviceId !== null && !devices.inputs.some((device) => device.id === deviceId)) {
+      throw new IpcError("invalid_message", `unknown audio device: ${deviceId}`);
+    }
+    this.voiceDeviceId = deviceId;
+    const session = this.session;
+    if (session === null || session.state !== "ready" || !this.voiceController.active) {
+      return null;
+    }
+    await this.stopVoiceCapture();
+    return this.startVoiceCapture({
+      ...(deviceId === null ? {} : { deviceId }),
+      aecEnabled: this.voiceAecEnabled,
+    });
+  }
+
   async configureSpeech(config: SpeechConfigureInput): Promise<SpeechStatusData> {
+    const merged: SpeechConfigureInput = { ...this.speechConfig, ...config };
+    this.speechConfig = merged;
     const session = await this.ensureSession();
     const params: Record<string, unknown> = {};
     const assign = (key: string, value: string | undefined): void => {
@@ -373,17 +481,17 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
         params[key] = value;
       }
     };
-    assign("whisper_bin", config.whisperBin);
-    assign("whisper_model", config.whisperModel);
-    assign("piper_ja_bin", config.piperJaBin);
-    assign("piper_ja_model", config.piperJaModel);
-    assign("piper_ja_config", config.piperJaConfig);
-    assign("piper_en_bin", config.piperEnBin);
-    assign("piper_en_model", config.piperEnModel);
-    assign("piper_en_config", config.piperEnConfig);
-    assign("appdata_dir", config.appdataDir);
-    assign("recognition_language", config.recognitionLanguage);
-    assign("output_language", config.outputLanguage);
+    assign("whisper_bin", merged.whisperBin);
+    assign("whisper_model", merged.whisperModel);
+    assign("piper_ja_bin", merged.piperJaBin);
+    assign("piper_ja_model", merged.piperJaModel);
+    assign("piper_ja_config", merged.piperJaConfig);
+    assign("piper_en_bin", merged.piperEnBin);
+    assign("piper_en_model", merged.piperEnModel);
+    assign("piper_en_config", merged.piperEnConfig);
+    assign("appdata_dir", merged.appdataDir);
+    assign("recognition_language", merged.recognitionLanguage);
+    assign("output_language", merged.outputLanguage);
     const result = await session.sendCommand({
       commandId: randomUUID(),
       kind: "speech_configure",
@@ -472,7 +580,14 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     readonly generation: number;
   }): Promise<SpeechFinalOutcome & { readonly reobserved?: boolean }> {
     const outcome = this.voiceController.speechFinal(input);
-    if (outcome.kind === "instruction" && outcome.text.trim().length === 0) {
+    if (outcome.kind === "instruction") {
+      if (outcome.text.trim().length === 0) {
+        return outcome;
+      }
+      const handler = this.voiceInstructionHandler;
+      if (handler !== null && handler(outcome.text, outcome.generation)) {
+        this.voiceController.instructionConfirmed();
+      }
       return outcome;
     }
     if (outcome.kind !== "correction") {
@@ -507,6 +622,19 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     await this.desktopTransport.resume();
     if (generation !== this.voiceGeneration || this.stopController.isStopped) {
       return { ...outcome, reobserved: false };
+    }
+    const handler = this.voiceInstructionHandler;
+    if (handler === null) {
+      return { ...outcome, reobserved };
+    }
+    if (!reobserved) {
+      this.stopController.resume();
+      await this.desktopTransport.resume();
+    }
+    if (handler(outcome.text, outcome.generation)) {
+      this.voiceController.instructionValidated();
+    } else {
+      this.voiceController.resume();
     }
     return { ...outcome, reobserved };
   }
