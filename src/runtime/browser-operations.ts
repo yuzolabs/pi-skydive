@@ -148,17 +148,35 @@ export class BrowserOperations {
     }
   }
 
-  private ensureNotAborted(): void {
+  private ensureNotStopped(): void {
     if (this.context.stopController.isStopped || this.context.approvals.snapshot().stopped) {
       throw new IpcError("stopped", "operations are stopped; run /skydive start to resume");
     }
+  }
+
+  private ensureNotInterrupted(): void {
+    this.ensureNotStopped();
     if (this.context.stopController.isInterrupted) {
       throw new IpcError("interrupted", "operations are interrupted; wait for the user to resume");
     }
   }
 
+  async reobserveTab(tabId: string): Promise<boolean> {
+    this.ensureNotStopped();
+    const session = this.browserSession;
+    if (session === null || session.currentState !== "running") {
+      return false;
+    }
+    try {
+      const result = await session.snapshot(tabId);
+      return result.kind === "ok";
+    } catch {
+      return false;
+    }
+  }
+
   private async runBrowserRead<T>(execute: () => Promise<ReadResult<T>>): Promise<T> {
-    this.ensureNotAborted();
+    this.ensureNotStopped();
     const result = await execute();
     if (result.kind !== "ok") {
       throw browserBlockedError(result.reason, result.message);
@@ -167,7 +185,7 @@ export class BrowserOperations {
   }
 
   private async ensureBrowserSession(): Promise<BrowserSession> {
-    this.ensureNotAborted();
+    this.ensureNotStopped();
     const existing = this.browserSession;
     if (existing !== null && existing.currentState === "running") {
       return existing;
@@ -317,6 +335,9 @@ export class BrowserOperations {
   }
 
   async browserTabs(input: BrowserTabsInput): Promise<BrowserTabsResult> {
+    if (input.action !== "list") {
+      this.ensureNotInterrupted();
+    }
     const session = await this.ensureBrowserSession();
     switch (input.action) {
       case "list": {
@@ -416,6 +437,7 @@ export class BrowserOperations {
   }
 
   async browserAct(input: BrowserActInput): Promise<void> {
+    this.ensureNotInterrupted();
     const session = await this.ensureBrowserSession();
     const common = {
       ...(input.draft === true ? { draft: true } : {}),

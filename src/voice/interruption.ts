@@ -29,6 +29,15 @@ export type SpeechFinalOutcome =
   | { readonly kind: "stop_request"; readonly generation: number; readonly text: string }
   | { readonly kind: "unknown"; readonly generation: number; readonly text: string };
 
+const STANDALONE_STOP_PATTERNS: readonly RegExp[] = [
+  /^(止めて|やめて|止まって|停止|ストップ|ちょっと待って|待って|キャンセル)[!！。.\s]*$/,
+  /^(stop|stop now|wait|wait a second|hold on|cancel)[!！。.\s]*$/i,
+];
+
+const BARE_NEGATION_PATTERNS: readonly RegExp[] = [
+  /^(違う|ちがう|違って|wrong|no|nope)[!！。.\s]*$/i,
+];
+
 const CORRECTION_PATTERNS: readonly RegExp[] = [
   /違う/,
   /ちがう/,
@@ -59,16 +68,38 @@ const STOP_PATTERNS: readonly RegExp[] = [
   /\bhold on\b/i,
 ];
 
+export function isStandaloneStopCommand(text: string): boolean {
+  const normalized = text.trim();
+  if (normalized.length === 0) {
+    return false;
+  }
+  return STANDALONE_STOP_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
+export function isBareNegation(text: string): boolean {
+  const normalized = text.trim();
+  if (normalized.length === 0) {
+    return false;
+  }
+  return BARE_NEGATION_PATTERNS.some((pattern) => pattern.test(normalized));
+}
+
 export function classifyUtterance(text: string): UtteranceKind {
   const normalized = text.trim();
   if (normalized.length === 0) {
     return "unknown";
   }
+  if (
+    isStandaloneStopCommand(normalized) ||
+    STOP_PATTERNS.some((pattern) => pattern.test(normalized))
+  ) {
+    return "stop_request";
+  }
+  if (isBareNegation(normalized)) {
+    return "stop_request";
+  }
   if (CORRECTION_PATTERNS.some((pattern) => pattern.test(normalized))) {
     return "correction";
-  }
-  if (STOP_PATTERNS.some((pattern) => pattern.test(normalized))) {
-    return "stop_request";
   }
   return "unknown";
 }
@@ -129,6 +160,24 @@ export class VoiceInterruptionController {
     }
   }
 
+  turnCompleted(): void {
+    if (this.stateValue === "executing" || this.stateValue === "speaking") {
+      this.stateValue = "listening";
+    }
+  }
+
+  responseFailed(): void {
+    this.turnCompleted();
+  }
+
+  recognitionFailed(): void {
+    if (this.stateValue === "recognizing") {
+      this.stateValue = "listening";
+    } else if (this.stateValue === "interrupted") {
+      this.stateValue = "paused";
+    }
+  }
+
   speechStarted(): SpeechStartedOutcome {
     if (!this.active) {
       return { interrupted: false, generation: this.generationValue };
@@ -162,14 +211,13 @@ export class VoiceInterruptionController {
       return { kind, generation, text };
     }
     if (this.stateValue === "recognizing") {
-      const kind = classifyUtterance(text);
-      if (kind === "stop_request") {
-        this.stateValue = "paused";
-        return { kind, generation, text };
+      if (text.length === 0) {
+        this.stateValue = "listening";
+        return { kind: "instruction", generation, text };
       }
-      if (kind === "correction") {
-        this.stateValue = "reobserving";
-        return { kind, generation, text };
+      if (isStandaloneStopCommand(text)) {
+        this.stateValue = "paused";
+        return { kind: "stop_request", generation, text };
       }
       this.stateValue = "listening";
       return { kind: "instruction", generation, text };

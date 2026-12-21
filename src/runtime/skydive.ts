@@ -148,6 +148,8 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
   private readonly desktopBackend: DesktopInputBackend;
   private readonly reobserveWindow: (hwnd: number) => Promise<void>;
   private interruptedTargetHwnd: number | null = null;
+  private lastBrowserTabId: string | null = null;
+  private interruptedBrowserTabId: string | null = null;
   readonly approvals = new ApprovalController();
 
   constructor(
@@ -178,7 +180,7 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
         () => this.session,
         () => this.ensureSession(),
       );
-    this.desktopBackend = new DesktopInputBackend(this.desktopTransport, () => this.gate.isStopped);
+    this.desktopBackend = new DesktopInputBackend(this.desktopTransport, () => this.gate.isAborted);
     this.stopController.onStop((reason) => {
       this.voiceController.stop();
       void this.desktopTransport.emergencyStop(reason);
@@ -265,6 +267,7 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
       return outcome;
     }
     this.interruptedTargetHwnd = this.lastObservation?.window.hwnd ?? null;
+    this.interruptedBrowserTabId = this.lastBrowserTabId;
     this.lastObservation = null;
     this.stopController.interrupt("speech_started");
     const generation = await this.desktopTransport.interrupt("speech_started");
@@ -283,15 +286,28 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
       return outcome;
     }
     const hwnd = this.interruptedTargetHwnd;
-    if (hwnd === null) {
-      return { ...outcome, reobserved: false };
+    const browserTabId = this.interruptedBrowserTabId;
+    let reobserved = false;
+    if (hwnd !== null) {
+      try {
+        await this.reobserveWindow(hwnd);
+        reobserved = true;
+      } catch {
+        reobserved = false;
+      }
+    } else if (browserTabId !== null) {
+      this.stopController.resume();
+      await this.desktopTransport.resume();
+      reobserved = await this.browserOperations.reobserveTab(browserTabId);
+      if (!reobserved) {
+        this.stopController.interrupt("speech_started");
+      }
     }
-    try {
-      await this.reobserveWindow(hwnd);
-      return { ...outcome, reobserved: true };
-    } catch {
-      return { ...outcome, reobserved: false };
+    if (reobserved) {
+      this.stopController.resume();
+      await this.desktopTransport.resume();
     }
+    return { ...outcome, reobserved };
   }
 
   async resumeVoiceInterruption(): Promise<{ readonly state: VoiceSessionState }> {
@@ -457,6 +473,7 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     this.stopController.reset();
     this.voiceController.reset();
     this.interruptedTargetHwnd = null;
+    this.interruptedBrowserTabId = null;
     this.approvals.beginSession({ sessionId });
   }
 
@@ -589,11 +606,19 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
   }
 
   async browserTabs(input: BrowserTabsInput): Promise<BrowserTabsResult> {
-    return this.browserOperations.browserTabs(input);
+    const result = await this.browserOperations.browserTabs(input);
+    if (result.tab !== undefined) {
+      this.lastBrowserTabId = result.tab.tabId;
+    }
+    return result;
   }
 
   async browserObserve(input: BrowserObserveInput): Promise<BrowserObserveResult> {
-    return this.browserOperations.browserObserve(input);
+    const result = await this.browserOperations.browserObserve(input);
+    if (result.kind !== "list_downloads") {
+      this.lastBrowserTabId = result.tab.tabId;
+    }
+    return result;
   }
 
   async browserAct(input: BrowserActInput): Promise<void> {
@@ -602,6 +627,9 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     }
     if (this.voiceController.active) {
       this.voiceController.instructionConfirmed();
+    }
+    if ("tabId" in input) {
+      this.lastBrowserTabId = input.tabId;
     }
     return this.browserOperations.browserAct(input);
   }
@@ -673,6 +701,8 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     this.session = null;
     this.lastObservation = null;
     this.interruptedTargetHwnd = null;
+    this.interruptedBrowserTabId = null;
+    this.lastBrowserTabId = null;
     this.targetVersions.clear();
     this.voiceController.stop();
     this.stopController.stop("user_stop");

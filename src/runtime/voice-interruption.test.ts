@@ -129,11 +129,11 @@ describe("SkydiveRuntime voice interruption", () => {
     expect(outcome).toMatchObject({ kind: "correction", reobserved: true });
     expect(harness.reobserved).toEqual([10]);
     expect(harness.runtime.voiceState).toBe("reobserving");
-    expect(harness.stopController().isInterrupted).toBe(true);
+    expect(harness.stopController().isInterrupted).toBe(false);
     const resumed = await harness.runtime.resumeVoiceInterruption();
     expect(resumed.state).toBe("executing");
     expect(harness.stopController().isInterrupted).toBe(false);
-    expect(harness.resumes).toBe(1);
+    expect(harness.resumes).toBe(2);
   });
 
   test("stop requests keep operations paused until the user resumes", async () => {

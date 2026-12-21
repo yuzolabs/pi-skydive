@@ -1,19 +1,35 @@
 import { describe, expect, test } from "bun:test";
-import { classifyUtterance, VoiceInterruptionController } from "./interruption";
+import {
+  classifyUtterance,
+  isStandaloneStopCommand,
+  VoiceInterruptionController,
+} from "./interruption";
 
 describe("utterance classification", () => {
   test("recognizes Japanese and English corrections", () => {
     expect(classifyUtterance("違う、左のボタン")).toBe("correction");
     expect(classifyUtterance("右じゃなくて左")).toBe("correction");
-    expect(classifyUtterance("ちょっと待って、Bluetoothの方")).toBe("correction");
     expect(classifyUtterance("No, the left one")).toBe("correction");
+    expect(classifyUtterance("Open Notepad instead of Calculator")).toBe("correction");
   });
 
-  test("recognizes Japanese and English stop requests", () => {
+  test("stop requests take priority over corrections", () => {
     expect(classifyUtterance("止めて")).toBe("stop_request");
     expect(classifyUtterance("ちょっと待って")).toBe("stop_request");
     expect(classifyUtterance("Stop")).toBe("stop_request");
     expect(classifyUtterance("stop now")).toBe("stop_request");
+    expect(classifyUtterance("No, stop!")).toBe("stop_request");
+    expect(classifyUtterance("違う、止めて")).toBe("stop_request");
+    expect(classifyUtterance("ちょっと待って、Bluetoothの方")).toBe("stop_request");
+    expect(classifyUtterance("No")).toBe("stop_request");
+    expect(classifyUtterance("違う")).toBe("stop_request");
+  });
+
+  test("recognizes standalone stop commands", () => {
+    expect(isStandaloneStopCommand("止めて")).toBe(true);
+    expect(isStandaloneStopCommand("Stop")).toBe(true);
+    expect(isStandaloneStopCommand("キャンセルボタンを探して")).toBe(false);
+    expect(isStandaloneStopCommand("Wait for the dialog")).toBe(false);
   });
 
   test("treats other text as unknown", () => {
@@ -83,16 +99,67 @@ describe("VoiceInterruptionController", () => {
     }
   });
 
-  test("speech final during listening returns an instruction and stays listening", () => {
-    const controller = new VoiceInterruptionController();
-    controller.start();
-    const started = controller.speechStarted();
-    const outcome = controller.speechFinal({
-      text: "メモ帳を開いて",
-      generation: started.generation,
+  test("speech final during listening treats general speech as instructions", () => {
+    for (const text of [
+      "メモ帳を開いて",
+      "右の方のボタンを押して",
+      "Check that there are no errors",
+      "Open Notepad instead of Calculator",
+      "キャンセルボタンを探して",
+      "Wait for the dialog",
+    ]) {
+      const controller = new VoiceInterruptionController();
+      controller.start();
+      const started = controller.speechStarted();
+      const outcome = controller.speechFinal({ text, generation: started.generation });
+      expect(outcome).toMatchObject({ kind: "instruction", text });
+      expect(controller.state).toBe("listening");
+    }
+  });
+
+  test("standalone stop commands during listening pause and empty results stay listening", () => {
+    const stopController = new VoiceInterruptionController();
+    stopController.start();
+    const stopStarted = stopController.speechStarted();
+    const stopOutcome = stopController.speechFinal({
+      text: "止めて",
+      generation: stopStarted.generation,
     });
-    expect(outcome).toMatchObject({ kind: "instruction", text: "メモ帳を開いて" });
-    expect(controller.state).toBe("listening");
+    expect(stopOutcome.kind).toBe("stop_request");
+    expect(stopController.state).toBe("paused");
+    const emptyController = new VoiceInterruptionController();
+    emptyController.start();
+    const emptyStarted = emptyController.speechStarted();
+    const emptyOutcome = emptyController.speechFinal({
+      text: "",
+      generation: emptyStarted.generation,
+    });
+    expect(emptyOutcome).toMatchObject({ kind: "instruction", text: "" });
+    expect(emptyController.state).toBe("listening");
+  });
+
+  test("turn completion and recognition failure recover listening states", () => {
+    const executing = new VoiceInterruptionController();
+    executing.start();
+    executing.instructionConfirmed();
+    executing.turnCompleted();
+    expect(executing.state).toBe("listening");
+    const failed = new VoiceInterruptionController();
+    failed.start();
+    failed.instructionConfirmed();
+    failed.responseFailed();
+    expect(failed.state).toBe("listening");
+    const recognizing = new VoiceInterruptionController();
+    recognizing.start();
+    recognizing.speechStarted();
+    recognizing.recognitionFailed();
+    expect(recognizing.state).toBe("listening");
+    const interrupted = new VoiceInterruptionController();
+    interrupted.start();
+    interrupted.instructionConfirmed();
+    interrupted.speechStarted();
+    interrupted.recognitionFailed();
+    expect(interrupted.state).toBe("paused");
   });
 
   test("stopping ends the session and ignores further speech events", () => {
