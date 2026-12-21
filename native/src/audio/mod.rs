@@ -3,7 +3,9 @@
 
 pub mod capture;
 pub mod pipeline;
+pub mod playback;
 pub mod resample;
 pub mod ring;
+pub mod speech;
 pub mod vad;
 pub mod voice;

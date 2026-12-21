@@ -8,12 +8,18 @@ import {
   type InterruptData,
   type ListWindowsData,
   type ObservationData,
+  type PlaybackCancelledEvent,
+  type PlaybackErrorEvent,
+  type PlaybackFinishedEvent,
+  type PlaybackStartedEvent,
   PROTOCOL_VERSION,
   parseCommandData,
   parseJsonLine,
   parseNativeMessage,
+  type SpeakData,
   type SpeechFinalEvent,
   type SpeechStartedEvent,
+  type SpeechStatusData,
   type VoiceStatusData,
 } from "./protocol";
 import { type IpcTransport, sendMessage } from "./transport";
@@ -76,6 +82,13 @@ export type CommandResult =
   | {
       commandId: string;
       status: "ok";
+      kind: "speech_configure" | "speech_status";
+      data: SpeechStatusData;
+    }
+  | { commandId: string; status: "ok"; kind: "speak"; data: SpeakData }
+  | {
+      commandId: string;
+      status: "ok";
       kind:
         | "ping"
         | "show_hud"
@@ -83,6 +96,7 @@ export type CommandResult =
         | "desktop_act"
         | "emergency_stop"
         | "resume"
+        | "cancel_speech"
         | "shutdown";
     };
 
@@ -94,6 +108,10 @@ export interface IpcSessionOptions {
   onSpeechStarted?: (event: SpeechStartedEvent) => void;
   onSpeechFinal?: (event: SpeechFinalEvent) => void;
   onAudioError?: (event: AudioErrorEvent) => void;
+  onPlaybackStarted?: (event: PlaybackStartedEvent) => void;
+  onPlaybackFinished?: (event: PlaybackFinishedEvent) => void;
+  onPlaybackCancelled?: (event: PlaybackCancelledEvent) => void;
+  onPlaybackError?: (event: PlaybackErrorEvent) => void;
 }
 
 type SessionState = "idle" | "connecting" | "ready" | "stopped";
@@ -293,6 +311,34 @@ export class IpcSession {
         }
         this.options.onAudioError?.(message);
         return;
+      case "playback_started":
+        if (message.session_id !== this.options.sessionId) {
+          this.protocolErrors.push(`playback_started session mismatch: ${message.session_id}`);
+          return;
+        }
+        this.options.onPlaybackStarted?.(message);
+        return;
+      case "playback_finished":
+        if (message.session_id !== this.options.sessionId) {
+          this.protocolErrors.push(`playback_finished session mismatch: ${message.session_id}`);
+          return;
+        }
+        this.options.onPlaybackFinished?.(message);
+        return;
+      case "playback_cancelled":
+        if (message.session_id !== this.options.sessionId) {
+          this.protocolErrors.push(`playback_cancelled session mismatch: ${message.session_id}`);
+          return;
+        }
+        this.options.onPlaybackCancelled?.(message);
+        return;
+      case "playback_error":
+        if (message.session_id !== this.options.sessionId) {
+          this.protocolErrors.push(`playback_error session mismatch: ${message.session_id}`);
+          return;
+        }
+        this.options.onPlaybackError?.(message);
+        return;
     }
   }
 
@@ -384,6 +430,23 @@ export class IpcSession {
             commandId: message.command_id,
             status: "ok",
             kind: value.kind,
+            data: value.data,
+          });
+          return;
+        case "speech_configure":
+        case "speech_status":
+          pending.resolve({
+            commandId: message.command_id,
+            status: "ok",
+            kind: value.kind,
+            data: value.data,
+          });
+          return;
+        case "speak":
+          pending.resolve({
+            commandId: message.command_id,
+            status: "ok",
+            kind: "speak",
             data: value.data,
           });
           return;
