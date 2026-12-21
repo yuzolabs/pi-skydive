@@ -1,0 +1,303 @@
+import { describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { type BrowserDriver, BrowserSession, type BrowserSessionOptions } from "./session";
+import type {
+  BrowserProfile,
+  DownloadRecord,
+  FileUploadRequest,
+  FormFillRequest,
+  PageSnapshot,
+  TabInfo,
+} from "./types";
+
+function makeTab(overrides: Partial<TabInfo> & { tabId: string }): TabInfo {
+  return {
+    tabId: overrides.tabId,
+    url: overrides.url ?? "http://localhost:3000/",
+    title: overrides.title ?? "Local test",
+    openedByTask: overrides.openedByTask ?? true,
+    ...(overrides.openerTabId === undefined ? {} : { openerTabId: overrides.openerTabId }),
+  };
+}
+
+function makeSnapshot(tabId: string): PageSnapshot {
+  return {
+    tabId,
+    url: "http://localhost:3000/",
+    title: "Local test",
+    sceneRevision: 1,
+    dom: { nodeId: "root", tagName: "body", attributes: {}, children: [] },
+    accessibility: { nodeId: "a11y-root", role: "WebArea", name: "Local test", children: [] },
+  };
+}
+
+class FakeDriver implements BrowserDriver {
+  readonly calls: string[] = [];
+  readonly launchedProfiles: BrowserProfile[] = [];
+  readonly filled: FormFillRequest[] = [];
+  readonly uploaded: FileUploadRequest[] = [];
+  readonly cancelledDownloads: string[] = [];
+  tabs: TabInfo[] = [];
+  downloads: DownloadRecord[] = [];
+  closed = false;
+  launchError: Error | null = null;
+  openTabError: Error | null = null;
+  openTabFailuresRemaining = 0;
+
+  async launch(profile: BrowserProfile): Promise<void> {
+    this.calls.push("launch");
+    this.launchedProfiles.push(profile);
+    if (this.launchError !== null) {
+      throw this.launchError;
+    }
+  }
+
+  async close(): Promise<void> {
+    this.calls.push("close");
+    this.closed = true;
+  }
+
+  async listTabs(): Promise<TabInfo[]> {
+    this.calls.push("listTabs");
+    return this.tabs;
+  }
+
+  async openTab(url: string, options: { readonly openedByTask: boolean }): Promise<TabInfo> {
+    this.calls.push(`openTab:${url}:${options.openedByTask}`);
+    if (this.openTabFailuresRemaining > 0) {
+      this.openTabFailuresRemaining -= 1;
+      throw this.openTabError ?? new Error("openTab failed");
+    }
+    const tab = makeTab({
+      tabId: `tab-${this.tabs.length + 1}`,
+      url,
+      openedByTask: options.openedByTask,
+    });
+    this.tabs.push(tab);
+    return tab;
+  }
+
+  async closeTab(tabId: string): Promise<void> {
+    this.calls.push(`closeTab:${tabId}`);
+    this.tabs = this.tabs.filter((tab) => tab.tabId !== tabId);
+  }
+
+  async snapshot(tabId: string): Promise<PageSnapshot> {
+    this.calls.push(`snapshot:${tabId}`);
+    return makeSnapshot(tabId);
+  }
+
+  async fillField(request: FormFillRequest): Promise<void> {
+    this.calls.push("fillField");
+    this.filled.push(request);
+  }
+
+  async uploadFile(request: FileUploadRequest): Promise<void> {
+    this.calls.push("uploadFile");
+    this.uploaded.push(request);
+  }
+
+  async listDownloads(): Promise<DownloadRecord[]> {
+    this.calls.push("listDownloads");
+    return this.downloads;
+  }
+
+  async cancelDownload(downloadId: string): Promise<void> {
+    this.calls.push(`cancelDownload:${downloadId}`);
+    this.cancelledDownloads.push(downloadId);
+  }
+}
+
+const baseDir = join(tmpdir(), "skydive-browser-session");
+
+function createSession(
+  driver: FakeDriver,
+  options: Partial<BrowserSessionOptions> = {},
+): BrowserSession {
+  return new BrowserSession({
+    driver,
+    profileBaseDir: options.profileBaseDir ?? baseDir,
+    profileId: options.profileId ?? "default",
+    ...(options.inputEnabled === undefined ? {} : { inputEnabled: options.inputEnabled }),
+    ...(options.retry === undefined ? {} : { retry: options.retry }),
+    ...(options.sharedBrowserRoots === undefined
+      ? {}
+      : { sharedBrowserRoots: options.sharedBrowserRoots }),
+    ...(options.stopTimeoutMs === undefined ? {} : { stopTimeoutMs: options.stopTimeoutMs }),
+  });
+}
+
+describe("BrowserSession", () => {
+  test("starts with a dedicated profile and is idempotent", async () => {
+    const driver = new FakeDriver();
+    const session = createSession(driver);
+    expect(await session.start()).toEqual({ kind: "ok" });
+    expect(session.currentState).toBe("running");
+    expect(session.currentProfile?.directory).toBe(resolve(baseDir, "default"));
+    expect(await session.start()).toEqual({ kind: "ok" });
+    expect(driver.launchedProfiles).toHaveLength(1);
+  });
+
+  test("refuses to launch inside a shared browser profile root", async () => {
+    const driver = new FakeDriver();
+    const session = createSession(driver, { sharedBrowserRoots: [baseDir] });
+    expect(await session.start()).toEqual({
+      kind: "blocked",
+      reason: "shared_browser_profile_forbidden",
+    });
+    expect(driver.launchedProfiles).toHaveLength(0);
+    expect(session.currentState).toBe("idle");
+  });
+
+  test("reports a launch failure and stays idle", async () => {
+    const driver = new FakeDriver();
+    driver.launchError = new Error("no browser");
+    const session = createSession(driver);
+    expect(await session.start()).toEqual({
+      kind: "blocked",
+      reason: "operation_failed",
+      message: "no browser",
+    });
+    expect(session.currentState).toBe("idle");
+    expect(session.currentProfile).toBeNull();
+  });
+
+  test("rejects external targets before calling the driver", async () => {
+    const driver = new FakeDriver();
+    const session = createSession(driver);
+    await session.start();
+    expect(await session.openLocalTab("https://example.com/")).toEqual({
+      kind: "blocked",
+      reason: "external_target_not_allowed",
+    });
+    expect(driver.calls.filter((call) => call.startsWith("openTab"))).toHaveLength(0);
+  });
+
+  test("opens a local tab and returns a DOM and accessibility snapshot", async () => {
+    const driver = new FakeDriver();
+    const session = createSession(driver);
+    await session.start();
+    const opened = await session.openLocalTab("http://localhost:3000/form");
+    expect(opened.kind).toBe("ok");
+    if (opened.kind !== "ok") {
+      return;
+    }
+    const snapshot = await session.snapshot(opened.value.tabId);
+    expect(snapshot.kind).toBe("ok");
+    if (snapshot.kind !== "ok") {
+      return;
+    }
+    expect(snapshot.value.dom.tagName).toBe("body");
+    expect(snapshot.value.accessibility.role).toBe("WebArea");
+  });
+
+  test("rejects snapshotting a non-local tab", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "external", url: "https://example.com/" })];
+    const session = createSession(driver);
+    await session.start();
+    expect(await session.snapshot("external")).toEqual({
+      kind: "blocked",
+      reason: "external_target_not_allowed",
+    });
+    expect(driver.calls).not.toContain("snapshot:external");
+  });
+
+  test("disables form and file input until approval integration", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    const session = createSession(driver);
+    await session.start();
+    expect(session.inputAllowed).toBe(false);
+    expect(await session.fillField({ tabId: "tab-1", fieldId: "name", value: "x" })).toEqual({
+      kind: "blocked",
+      reason: "input_disabled",
+    });
+    expect(
+      await session.uploadFile({ tabId: "tab-1", fieldId: "file", filePath: "C:\\temp\\a.txt" }),
+    ).toEqual({ kind: "blocked", reason: "input_disabled" });
+    expect(driver.filled).toHaveLength(0);
+    expect(driver.uploaded).toHaveLength(0);
+  });
+
+  test("performs form and file operations on a local tab when input is enabled", async () => {
+    const driver = new FakeDriver();
+    driver.tabs = [makeTab({ tabId: "tab-1" })];
+    const session = createSession(driver, { inputEnabled: true });
+    await session.start();
+    expect(await session.fillField({ tabId: "tab-1", fieldId: "name", value: "x" })).toEqual({
+      kind: "ok",
+    });
+    expect(
+      await session.uploadFile({ tabId: "tab-1", fieldId: "file", filePath: "C:\\temp\\a.txt" }),
+    ).toEqual({ kind: "ok" });
+    expect(driver.filled).toEqual([{ tabId: "tab-1", fieldId: "name", value: "x" }]);
+    expect(driver.uploaded).toEqual([
+      { tabId: "tab-1", fieldId: "file", filePath: "C:\\temp\\a.txt" },
+    ]);
+  });
+
+  test("lists and cancels downloads through the driver", async () => {
+    const driver = new FakeDriver();
+    driver.downloads = [
+      {
+        downloadId: "dl-1",
+        url: "http://localhost:3000/file.txt",
+        suggestedFilename: "file.txt",
+        state: "started",
+      },
+    ];
+    const session = createSession(driver);
+    await session.start();
+    const listed = await session.listDownloads();
+    expect(listed.kind).toBe("ok");
+    if (listed.kind === "ok") {
+      expect(listed.value).toHaveLength(1);
+    }
+    expect(await session.cancelDownload("dl-1")).toEqual({ kind: "ok" });
+    expect(driver.cancelledDownloads).toEqual(["dl-1"]);
+  });
+
+  test("stop closes the driver and blocks further operations", async () => {
+    const driver = new FakeDriver();
+    const session = createSession(driver);
+    await session.start();
+    await session.stop();
+    expect(driver.closed).toBe(true);
+    expect(session.currentState).toBe("stopped");
+    expect(await session.openLocalTab("http://localhost:3000/")).toEqual({
+      kind: "blocked",
+      reason: "stopped",
+    });
+  });
+
+  test("stop aborts a pending retry wait", async () => {
+    const driver = new FakeDriver();
+    driver.openTabError = new Error("transient");
+    driver.openTabFailuresRemaining = 5;
+    const session = createSession(driver, { retry: { attempts: 5, delayMs: 60_000 } });
+    await session.start();
+    const startedAt = performance.now();
+    const pending = session.openLocalTab("http://localhost:3000/");
+    await new Promise((resolveDelay) => {
+      setTimeout(resolveDelay, 10);
+    });
+    await session.stop();
+    const result = await pending;
+    expect(result).toEqual({ kind: "blocked", reason: "stopped" });
+    expect(performance.now() - startedAt).toBeLessThan(1000);
+    expect(driver.calls.filter((call) => call.startsWith("openTab"))).toHaveLength(1);
+  });
+
+  test("retries a failing local tab open until it succeeds", async () => {
+    const driver = new FakeDriver();
+    driver.openTabError = new Error("transient");
+    driver.openTabFailuresRemaining = 2;
+    const session = createSession(driver, { retry: { attempts: 5, delayMs: 1 } });
+    await session.start();
+    const result = await session.openLocalTab("http://localhost:3000/");
+    expect(result.kind).toBe("ok");
+    expect(driver.calls.filter((call) => call.startsWith("openTab"))).toHaveLength(3);
+  });
+});
