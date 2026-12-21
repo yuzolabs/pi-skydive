@@ -56,7 +56,7 @@ mod windows_capture {
     const WAVE_MAPPER: Uint = 0xFFFF_FFFF;
     const CALLBACK_NULL: usize = 0;
     const WHDR_DONE: Uint = 0x0000_0001;
-    const DRVM_MAPPER_PREFERRED_GET: Uint = 0x4201;
+    const DRVM_MAPPER_PREFERRED_GET: Uint = 0x2015;
     const TARGET_SAMPLE_RATE: u32 = 16_000;
     const TARGET_CHANNELS: u16 = 1;
     const BUFFER_COUNT: usize = 4;

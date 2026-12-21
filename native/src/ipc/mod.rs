@@ -508,7 +508,7 @@ impl NativeSession {
                 };
                 let include_image = bool_param(&params, "include_image").unwrap_or(true);
                 let query = string_param(&params, "query");
-                self.operation_active.store(true, Ordering::SeqCst);
+                let observe_counter = self.interrupt_counter.load(Ordering::SeqCst);
                 let observation_result = observation::observe(
                     target_id,
                     target_version,
@@ -517,13 +517,14 @@ impl NativeSession {
                     include_image,
                     query,
                 );
-                self.operation_active.store(false, Ordering::SeqCst);
                 match observation_result {
                     Ok(result) => {
                         if let Some(transition) = target_transition {
                             self.commit_target(transition, permission_generation);
                         }
-                        self.paused.store(false, Ordering::SeqCst);
+                        if self.interrupt_counter.load(Ordering::SeqCst) == observe_counter {
+                            self.paused.store(false, Ordering::SeqCst);
+                        }
                         let replaced = self.observations.current(target_id).is_some();
                         let _ = self.observations.insert(result.clone());
                         if replaced
