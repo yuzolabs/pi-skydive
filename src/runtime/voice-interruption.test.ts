@@ -369,4 +369,59 @@ describe("SkydiveRuntime voice interruption", () => {
       ),
     ).toBe(true);
   });
+
+  test("recognition failures recover listening without stopping the session", async () => {
+    const notifications: Array<{ message: string; level: string }> = [];
+    const transport: DesktopInputTransport = {
+      async execute() {},
+      async emergencyStop() {},
+      async interrupt() {
+        return undefined;
+      },
+      async resume() {},
+    };
+    const runtime = new SkydiveRuntime((notification) => notifications.push(notification), {
+      desktopTransport: transport,
+    });
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    runtime.startVoiceSession();
+    const started = await runtime.handleVoiceSpeechStarted();
+    expect(started.interrupted).toBe(false);
+    expect(runtime.voiceState).toBe("recognizing");
+    runtime.handleVoiceAudioError("recognition_failed", "whisper failed");
+    expect(runtime.voiceState).toBe("listening");
+    expect(runtime.approvals.snapshot().stopped).toBe(false);
+    const stopController = (runtime as unknown as { stopController: StopController })
+      .stopController;
+    expect(stopController.isStopped).toBe(false);
+    expect(
+      notifications.some((notification) => notification.message.includes("recognition failed")),
+    ).toBe(true);
+  });
+
+  test("playback errors and turn completion return to listening", async () => {
+    const notifications: Array<{ message: string; level: string }> = [];
+    const transport: DesktopInputTransport = {
+      async execute() {},
+      async emergencyStop() {},
+      async interrupt() {
+        return undefined;
+      },
+      async resume() {},
+    };
+    const runtime = new SkydiveRuntime((notification) => notifications.push(notification), {
+      desktopTransport: transport,
+    });
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    runtime.startVoiceSession();
+    runtime.notifyVoiceExecuting();
+    runtime.handleVoicePlaybackError("tts missing");
+    expect(runtime.voiceState).toBe("listening");
+    runtime.notifyVoiceExecuting();
+    runtime.notifyVoiceTurnCompleted();
+    expect(runtime.voiceState).toBe("listening");
+    expect(
+      notifications.some((notification) => notification.message.includes("playback failed")),
+    ).toBe(true);
+  });
 });
