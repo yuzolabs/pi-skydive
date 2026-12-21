@@ -140,6 +140,7 @@ export class SkydiveRuntime implements DesktopToolRuntime {
   private lastObservation: ObservationData | null = null;
   private destination: SendDestination | null = null;
   private approvalPrompt: ApprovalPromptUi | null = null;
+  private piSessionId: string | null = null;
   readonly approvals = new ApprovalController();
 
   constructor(private notify: Notify = () => {}) {}
@@ -170,8 +171,12 @@ export class SkydiveRuntime implements DesktopToolRuntime {
 
   async start(): Promise<SkydiveStatus> {
     await this.stop();
+    this.beginApprovalSession();
+    return this.launchNative();
+  }
+
+  private async launchNative(): Promise<SkydiveStatus> {
     this.sessionId = randomUUID();
-    this.approvals.beginSession({ sessionId: this.sessionId });
     const native = spawnNativeProcess();
     this.nativeProcess = native;
     const session = new IpcSession(native.transport, {
@@ -243,14 +248,11 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     const previousVersion = this.targetVersions.get(targetId) ?? 0;
     const targetVersion = previousVersion + 1;
     const observationId = randomUUID();
-    if (
-      session.currentTarget.targetId !== targetId &&
-      session.currentTarget.targetId.startsWith("window:")
-    ) {
-      const approved = await this.requestTargetApproval(windowTargetDescriptor(targetId));
-      if (!approved) {
-        throw new IpcError("target_mismatch", "target change was not approved");
-      }
+    const approved = await this.requestTargetApproval(windowTargetDescriptor(targetId));
+    if (!approved) {
+      throw new IpcError("target_mismatch", "target change was not approved");
+    }
+    if (session.currentTarget.targetId !== targetId) {
       session.advancePermissionGeneration();
     }
     session.updateTarget({ targetId, targetVersion, observationId });
@@ -457,12 +459,25 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     }
   }
 
+  private beginApprovalSession(): void {
+    const sessionId = this.piSessionId ?? this.sessionId ?? randomUUID();
+    this.approvals.beginSession({ sessionId });
+  }
+
+  private ensureApprovalSession(): void {
+    const snapshot = this.approvals.snapshot();
+    if (snapshot.sessionId === null || snapshot.stopped) {
+      this.beginApprovalSession();
+    }
+  }
+
   private async ensureSession(): Promise<IpcSession> {
     const current = this.session;
     if (current !== null && current.state === "ready") {
       return current;
     }
-    await this.start();
+    this.ensureApprovalSession();
+    await this.launchNative();
     const session = this.session;
     if (session === null || session.state !== "ready") {
       throw new IpcError("not_ready", "Skydive native helper is not running");
@@ -470,10 +485,12 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     return session;
   }
 
-  resetApprovalForSessionChange(): void {
-    this.approvals.resetForSessionChange();
-    this.lastObservation = null;
-    this.targetVersions.clear();
+  async resetApprovalForSessionChange(sessionId?: string): Promise<void> {
+    if (sessionId !== undefined) {
+      this.piSessionId = sessionId;
+    }
+    await this.stop();
+    this.beginApprovalSession();
   }
 
   filterContextMessages<T extends object>(
@@ -572,7 +589,22 @@ export class SkydiveRuntime implements DesktopToolRuntime {
       return false;
     }
     const outcome = await promptOperationApproval(this.approvalPrompt, this.approvals, request);
-    return outcome.kind === "granted";
+    if (outcome.kind !== "granted") {
+      return false;
+    }
+    if (!this.approvals.authorizeOperation(request, outcome.grant)) {
+      return false;
+    }
+    if (decision.requiresSendPermission && this.destination !== null) {
+      const sendOutcome = await promptSendPermission(this.approvalPrompt, this.approvals, {
+        destination: this.destination,
+        target,
+      });
+      if (sendOutcome.kind !== "granted") {
+        return false;
+      }
+    }
+    return true;
   }
 
   private async performStop(): Promise<void> {

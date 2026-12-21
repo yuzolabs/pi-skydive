@@ -65,12 +65,12 @@ export function registerExtension(
     runtime.setNotify(notifyFromContext(ctx));
     runtime.setApprovalPrompt(approvalPromptFromContext(ctx));
     runtime.setDestination(destinationFromModel(ctx.model));
-    runtime.resetApprovalForSessionChange();
+    await runtime.resetApprovalForSessionChange(ctx.sessionManager.getSessionId());
   });
   pi.on("session_tree", async (_event, ctx) => {
     runtime.setApprovalPrompt(approvalPromptFromContext(ctx));
     runtime.setDestination(destinationFromModel(ctx.model));
-    runtime.resetApprovalForSessionChange();
+    await runtime.resetApprovalForSessionChange(ctx.sessionManager.getSessionId());
   });
   pi.on("context", async (event, ctx) => {
     runtime.setDestination(destinationFromModel(ctx.model));

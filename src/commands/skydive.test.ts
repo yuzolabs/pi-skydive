@@ -164,6 +164,29 @@ describe("SkydiveRuntime approval wiring", () => {
     expect(message).toContain("destination=openai/gpt-test");
   });
 
+  test("begins an approval session on session start before the helper runs", async () => {
+    const runtime = new SkydiveRuntime();
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    expect(runtime.approvals.snapshot().sessionId).toBe("pi-session-1");
+    expect(runtime.approvals.snapshot().stopped).toBe(false);
+    expect(runtime.approvals.setMode("full", "user_key")).toEqual({ kind: "granted" });
+  });
+
+  test("returns to final approval mode and clears grants on session change", async () => {
+    const runtime = new SkydiveRuntime();
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    expect(runtime.approvals.setMode("full", "user_key")).toEqual({ kind: "granted" });
+    runtime.approvals.grantSendPermission({
+      source: "user_button",
+      destination: { providerId: "openai", modelId: "gpt-test" },
+      target: { kind: "window", targetId: "window:10", openedByTask: false },
+    });
+    await runtime.resetApprovalForSessionChange("pi-session-2");
+    expect(runtime.approvals.snapshot().sessionId).toBe("pi-session-2");
+    expect(runtime.approvals.currentMode).toBe("final");
+    expect(runtime.approvals.snapshot().sendPermission).toBeNull();
+  });
+
   test("resets full operation mode back to final approval mode on stop", async () => {
     const runtime = new SkydiveRuntime();
     runtime.approvals.beginSession({ sessionId: "session-1" });
