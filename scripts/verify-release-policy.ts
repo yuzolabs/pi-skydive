@@ -66,12 +66,20 @@ function checkCapacity(): void {
   const assetManifest = JSON.parse(
     readFileSync(join(repoRoot, "packages", "win32-x64", "package.json"), "utf8"),
   ) as { files?: string[] };
+  const browserManifest = JSON.parse(
+    readFileSync(join(repoRoot, "packages", "browser-win32-x64", "package.json"), "utf8"),
+  ) as { files?: string[] };
   const packages = [
     { name: "pi-skydive", directory: repoRoot, files: rootManifest.files ?? [] },
     {
       name: "pi-skydive-win32-x64",
       directory: join(repoRoot, "packages", "win32-x64"),
       files: assetManifest.files ?? [],
+    },
+    {
+      name: "pi-skydive-browser-win32-x64",
+      directory: join(repoRoot, "packages", "browser-win32-x64"),
+      files: browserManifest.files ?? [],
     },
   ];
   let total = 0;

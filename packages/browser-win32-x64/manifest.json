@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "package": {
+    "name": "pi-skydive-browser-win32-x64",
+    "version": "0.1.0"
+  },
+  "playwright_core": {
+    "version": "1.66.0",
+    "source": "https://github.com/microsoft/playwright/tree/v1.66.0/packages/playwright-core",
+    "license": "Apache-2.0",
+    "redistribution": "pending_confirmation"
+  },
+  "chromium": {
+    "candidate": "ungoogled-chromium 159.0.8154.58-1.1",
+    "source": "https://github.com/ungoogled-software/ungoogled-chromium-windows/releases/tag/159.0.8154.58-1.1",
+    "license": "BSD-3-Clause",
+    "compatibility": "unverified",
+    "redistribution": "pending_confirmation",
+    "assets": []
+  },
+  "notes": [
+    "Playwright standard Chromium is not treated as redistributable.",
+    "Browser distribution stays blocked until license, redistribution, and compatibility are confirmed."
+  ]
+}
