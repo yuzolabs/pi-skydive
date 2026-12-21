@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import type { TargetDescriptor } from "../approval/types";
 import type { ObservationData } from "../ipc/protocol";
 import {
   createDesktopToolSpecs,
   type DesktopToolRegistrar,
   type DesktopToolRuntime,
   registerDesktopTools,
+  SkydiveRuntime,
 } from "./skydive";
 
 const windowInfo = {
@@ -64,6 +66,15 @@ function createStubRuntime(): StubRuntime {
     },
   };
   return { runtime, calls };
+}
+
+function requestTargetApproval(
+  runtime: SkydiveRuntime,
+  target: TargetDescriptor,
+): Promise<boolean> {
+  return (
+    runtime as unknown as { requestTargetApproval(target: TargetDescriptor): Promise<boolean> }
+  ).requestTargetApproval(target);
 }
 
 describe("desktop tool specs", () => {
@@ -148,5 +159,100 @@ describe("desktop tool specs", () => {
     ]);
     expect(registered.every((entry) => entry.executionMode === "sequential")).toBe(true);
     expect(registered.every((entry) => entry.defaultActive === false)).toBe(true);
+  });
+});
+
+describe("SkydiveRuntime approval wiring", () => {
+  test("reports the approval mode and destination in settings", () => {
+    const messages: string[] = [];
+    const runtime = new SkydiveRuntime((notification) => messages.push(notification.message));
+    runtime.setDestination({ providerId: "openai", modelId: "gpt-test" });
+    runtime.settings();
+    const message = messages.at(-1) ?? "";
+    expect(message).toContain("approval_mode=final_approval");
+    expect(message).toContain("send_permission=none");
+    expect(message).toContain("destination=openai/gpt-test");
+  });
+
+  test("begins an approval session on session start before the helper runs", async () => {
+    const runtime = new SkydiveRuntime();
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    expect(runtime.approvals.snapshot().sessionId).toBe("pi-session-1");
+    expect(runtime.approvals.snapshot().stopped).toBe(false);
+    expect(runtime.approvals.setMode("full", "user_key")).toEqual({ kind: "granted" });
+  });
+
+  test("returns to final approval mode and clears grants on session change", async () => {
+    const runtime = new SkydiveRuntime();
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    expect(runtime.approvals.setMode("full", "user_key")).toEqual({ kind: "granted" });
+    runtime.approvals.grantSendPermission({
+      source: "user_button",
+      destination: { providerId: "openai", modelId: "gpt-test" },
+      target: { kind: "window", targetId: "window:10", openedByTask: false },
+    });
+    await runtime.resetApprovalForSessionChange("pi-session-2");
+    expect(runtime.approvals.snapshot().sessionId).toBe("pi-session-2");
+    expect(runtime.approvals.currentMode).toBe("final");
+    expect(runtime.approvals.snapshot().sendPermission).toBeNull();
+  });
+
+  test("asks for send permission again when the destination changes", async () => {
+    const runtime = new SkydiveRuntime();
+    const target: TargetDescriptor = { kind: "window", targetId: "window:10", openedByTask: false };
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    runtime.setDestination({ providerId: "openai", modelId: "gpt-1" });
+    const prompts: string[] = [];
+    runtime.setApprovalPrompt({
+      async confirm(title) {
+        prompts.push(title);
+        return true;
+      },
+      async select() {
+        return undefined;
+      },
+    });
+    expect(await requestTargetApproval(runtime, target)).toBe(true);
+    expect(prompts).toEqual(["操作の承認", "送信許可"]);
+    prompts.length = 0;
+    runtime.setDestination({ providerId: "anthropic", modelId: "claude-1" });
+    expect(await requestTargetApproval(runtime, target)).toBe(true);
+    expect(prompts).toEqual(["送信許可"]);
+  });
+
+  test("asks for send permission again after it was declined", async () => {
+    const runtime = new SkydiveRuntime();
+    const target: TargetDescriptor = { kind: "window", targetId: "window:10", openedByTask: false };
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    const destination = { providerId: "openai", modelId: "gpt-1" };
+    runtime.setDestination(destination);
+    let allowSend = false;
+    const prompts: string[] = [];
+    runtime.setApprovalPrompt({
+      async confirm(title) {
+        prompts.push(title);
+        return title !== "送信許可" || allowSend;
+      },
+      async select() {
+        return undefined;
+      },
+    });
+    expect(await requestTargetApproval(runtime, target)).toBe(false);
+    expect(runtime.approvals.snapshot().sendPermission).toBeNull();
+    prompts.length = 0;
+    allowSend = true;
+    expect(await requestTargetApproval(runtime, target)).toBe(true);
+    expect(prompts).toEqual(["送信許可"]);
+    expect(runtime.approvals.evaluateSend({ destination, target })).toEqual({ kind: "allow" });
+  });
+
+  test("resets full operation mode back to final approval mode on stop", async () => {
+    const runtime = new SkydiveRuntime();
+    runtime.approvals.beginSession({ sessionId: "session-1" });
+    expect(runtime.approvals.setMode("full", "user_button")).toEqual({ kind: "granted" });
+    expect(runtime.status().approvalMode).toBe("full");
+    await runtime.stop();
+    expect(runtime.status().approvalMode).toBe("final");
+    expect(runtime.approvals.snapshot().stopped).toBe(true);
   });
 });

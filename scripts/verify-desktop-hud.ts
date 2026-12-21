@@ -63,6 +63,10 @@ async function main(): Promise<number> {
   const runtime = new SkydiveRuntime((notification) => {
     console.log(`[${notification.level}] ${notification.message}`);
   });
+  runtime.setApprovalPrompt({
+    confirm: async () => true,
+    select: async (_title, options) => options[0],
+  });
   try {
     const listing = await runtime.listWindows();
     console.log(`windows=${listing.windows.length} displays=${listing.displays.length}`);

@@ -22,6 +22,7 @@ export type IpcErrorCode =
   | "stale_generation"
   | "stale_target"
   | "stale_observation"
+  | "target_mismatch"
   | "stopped"
   | "transport_closed"
   | "command_timeout"
