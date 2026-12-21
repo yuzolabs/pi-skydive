@@ -235,7 +235,7 @@ describe("OperationGate approval checks", () => {
   });
 
   test("consumes a grant supplied for a normal operation on a newly approved target", async () => {
-    const { gate, approvals, setContext } = setup();
+    const { gate, approvals, setContext } = setup({ verifySendPermission: () => true });
     const backend = new MockBackend();
     setContext({ targetId: "window:99" });
     const request = operationRequest({
@@ -264,6 +264,56 @@ describe("OperationGate approval checks", () => {
       ),
     ).toMatchObject({ kind: "blocked", reason: "approval_invalid" });
     expect(backend.calls).toHaveLength(1);
+  });
+
+  test("blocks target expansion when no send permission verifier is configured", async () => {
+    const { gate, setContext } = setup();
+    const backend = new MockBackend();
+    setContext({ targetId: "window:99" });
+    const request = operationRequest({
+      target: { kind: "window", targetId: "window:99", openedByTask: false },
+      observationId: "obs-1",
+      elementId: "el-1",
+    });
+    const result = await gate.submit(
+      command("op-1", { request, expectation: expectation({ targetId: "window:99" }) }),
+      backend,
+    );
+    expect(result).toEqual({
+      kind: "blocked",
+      reason: "approval_required",
+      detail: "send_permission_required",
+    });
+    expect(backend.calls).toHaveLength(0);
+  });
+
+  test("checks send permission after operation approval until the grant is consumed", async () => {
+    const { gate, approvals, setContext } = setup({ verifySendPermission: () => false });
+    const backend = new MockBackend();
+    setContext({ targetId: "window:99" });
+    const request = operationRequest({
+      target: { kind: "window", targetId: "window:99", openedByTask: false },
+      observationId: "obs-1",
+      elementId: "el-1",
+    });
+    const approval = approvals.approveOperation(request, "user_key");
+    if (approval.kind !== "granted") {
+      throw new Error("expected grant");
+    }
+    const result = await gate.submit(
+      command("op-1", {
+        request,
+        expectation: expectation({ targetId: "window:99" }),
+        grant: approval.grant,
+      }),
+      backend,
+    );
+    expect(result).toEqual({
+      kind: "blocked",
+      reason: "approval_required",
+      detail: "send_permission_required",
+    });
+    expect(backend.calls).toHaveLength(0);
   });
 
   test("checks send permission when reconfirmation requires it", async () => {

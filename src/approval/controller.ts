@@ -210,7 +210,6 @@ export class ApprovalController {
       requestKey: operationKey(request),
     };
     this.operationGrants.set(grant.requestKey, grant);
-    this.approveTarget(request.target);
     return { kind: "granted", grant };
   }
 
@@ -234,6 +233,7 @@ export class ApprovalController {
       return false;
     }
     this.operationGrants.delete(key);
+    this.approveTarget(request.target);
     return true;
   }
 

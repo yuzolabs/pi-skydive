@@ -158,8 +158,7 @@ export class OperationGate {
         detail = decision.reason;
         if (
           decision.requiresSendPermission &&
-          this.verifySendPermission !== undefined &&
-          !this.verifySendPermission(command.request)
+          !(this.verifySendPermission?.(command.request) ?? false)
         ) {
           return {
             kind: "blocked",
