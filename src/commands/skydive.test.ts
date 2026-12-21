@@ -5,6 +5,7 @@ import {
   type DesktopToolRegistrar,
   type DesktopToolRuntime,
   registerDesktopTools,
+  SkydiveRuntime,
 } from "./skydive";
 
 const windowInfo = {
@@ -148,5 +149,28 @@ describe("desktop tool specs", () => {
     ]);
     expect(registered.every((entry) => entry.executionMode === "sequential")).toBe(true);
     expect(registered.every((entry) => entry.defaultActive === false)).toBe(true);
+  });
+});
+
+describe("SkydiveRuntime approval wiring", () => {
+  test("reports the approval mode and destination in settings", () => {
+    const messages: string[] = [];
+    const runtime = new SkydiveRuntime((notification) => messages.push(notification.message));
+    runtime.setDestination({ providerId: "openai", modelId: "gpt-test" });
+    runtime.settings();
+    const message = messages.at(-1) ?? "";
+    expect(message).toContain("approval_mode=final_approval");
+    expect(message).toContain("send_permission=none");
+    expect(message).toContain("destination=openai/gpt-test");
+  });
+
+  test("resets full operation mode back to final approval mode on stop", async () => {
+    const runtime = new SkydiveRuntime();
+    runtime.approvals.beginSession({ sessionId: "session-1" });
+    expect(runtime.approvals.setMode("full", "user_button")).toEqual({ kind: "granted" });
+    expect(runtime.status().approvalMode).toBe("full");
+    await runtime.stop();
+    expect(runtime.status().approvalMode).toBe("final");
+    expect(runtime.approvals.snapshot().stopped).toBe(true);
   });
 });

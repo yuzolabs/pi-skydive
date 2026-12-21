@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { SendDestination } from "./approval/types";
 import { handleSkydiveCommand, registerDesktopTools, SkydiveRuntime } from "./commands/skydive";
 import { type AssertInstallationOptions, assertInstallationIntact } from "./integrity/startup";
 
@@ -16,6 +17,15 @@ function notifyFromContext(ctx: {
   };
 }
 
+function destinationFromModel(
+  model: { readonly provider: string; readonly id: string } | undefined,
+): SendDestination | null {
+  if (model === undefined) {
+    return null;
+  }
+  return { providerId: model.provider, modelId: model.id };
+}
+
 export function registerExtension(
   pi: ExtensionAPI,
   options?: AssertInstallationOptions,
@@ -26,10 +36,14 @@ export function registerExtension(
     description: "Control the pi-skydive native helper",
     handler: async (args, ctx) => {
       runtime.setNotify(notifyFromContext(ctx));
+      runtime.setDestination(destinationFromModel(ctx.model));
       await handleSkydiveCommand(args, runtime);
     },
   });
   registerDesktopTools(pi, runtime);
+  pi.on("model_select", async (event, _ctx) => {
+    runtime.setDestination(destinationFromModel(event.model));
+  });
   pi.on("session_shutdown", async (_event, ctx) => {
     runtime.setNotify(notifyFromContext(ctx));
     await runtime.stop();

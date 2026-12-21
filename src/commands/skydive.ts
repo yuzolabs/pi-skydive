@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { type Static, type TSchema, Type } from "typebox";
+import { ApprovalController } from "../approval/controller";
+import type { ApprovalMode, SendDestination } from "../approval/types";
 import type { ListWindowsData, ObservationData, UiElement } from "../ipc/protocol";
 import { IpcError, IpcSession } from "../ipc/session";
 import {
@@ -19,6 +21,7 @@ export interface SkydiveStatus {
   interruptGeneration: number;
   lastStop: string | null;
   protocolErrors: readonly string[];
+  approvalMode: ApprovalMode;
 }
 
 export interface SkydiveNotification {
@@ -114,11 +117,17 @@ export class SkydiveRuntime implements DesktopToolRuntime {
   private stopping: Promise<void> | null = null;
   private readonly targetVersions = new Map<string, number>();
   private lastObservation: ObservationData | null = null;
+  private destination: SendDestination | null = null;
+  readonly approvals = new ApprovalController();
 
   constructor(private notify: Notify = () => {}) {}
 
   setNotify(notify: Notify): void {
     this.notify = notify;
+  }
+
+  setDestination(destination: SendDestination | null): void {
+    this.destination = destination;
   }
 
   status(): SkydiveStatus {
@@ -129,12 +138,14 @@ export class SkydiveRuntime implements DesktopToolRuntime {
       interruptGeneration: this.session?.currentInterruptGeneration ?? 0,
       lastStop: this.session?.lastStop?.reason ?? null,
       protocolErrors: this.session?.collectedProtocolErrors ?? [],
+      approvalMode: this.approvals.currentMode,
     };
   }
 
   async start(): Promise<SkydiveStatus> {
     await this.stop();
     this.sessionId = randomUUID();
+    this.approvals.beginSession({ sessionId: this.sessionId });
     const native = spawnNativeProcess();
     this.nativeProcess = native;
     const session = new IpcSession(native.transport, {
@@ -143,6 +154,7 @@ export class SkydiveRuntime implements DesktopToolRuntime {
       onStop: () => {
         this.lastObservation = null;
         this.targetVersions.clear();
+        this.approvals.stop();
         void this.releaseNativeProcess();
       },
     });
@@ -277,6 +289,7 @@ export class SkydiveRuntime implements DesktopToolRuntime {
         `binary_verified=${binary.verified}`,
         `interrupt_generation=${status.interruptGeneration}`,
         `last_stop=${status.lastStop ?? "none"}`,
+        `approval_mode=${status.approvalMode}`,
         `protocol_errors=${status.protocolErrors.length}`,
       ].join(" "),
       level: "info",
@@ -285,8 +298,18 @@ export class SkydiveRuntime implements DesktopToolRuntime {
   }
 
   settings(): void {
+    const snapshot = this.approvals.snapshot();
+    const mode = snapshot.mode === "final" ? "final_approval" : "full_operation";
+    const sendPermission =
+      snapshot.sendPermission === null
+        ? "none"
+        : `${snapshot.sendPermission.destination.providerId}/${snapshot.sendPermission.destination.modelId}`;
+    const destination =
+      this.destination === null
+        ? "none"
+        : `${this.destination.providerId}/${this.destination.modelId}`;
     this.notify({
-      message: "Skydive settings: approval_mode=final_approval voice=off",
+      message: `Skydive settings: approval_mode=${mode} voice=off send_permission=${sendPermission} destination=${destination}`,
       level: "info",
     });
   }
@@ -421,6 +444,7 @@ export class SkydiveRuntime implements DesktopToolRuntime {
     this.session = null;
     this.lastObservation = null;
     this.targetVersions.clear();
+    this.approvals.stop();
     await this.releaseNativeProcess();
   }
 
