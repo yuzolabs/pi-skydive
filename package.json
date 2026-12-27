@@ -53,7 +53,7 @@
   "trustedDependencies": [],
   "dependencies": {
     "pi-skydive-win32-x64": "0.1.0",
-    "playwright-core": "1.66.0"
+    "playwright-core": "1.66.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.11",
