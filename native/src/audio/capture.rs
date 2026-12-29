@@ -12,7 +12,6 @@ pub struct AudioDeviceInfo {
 pub enum CaptureMessage {
     Frame(Vec<i16>),
     Error(String),
-    Closed,
 }
 
 pub trait AudioCapture: Send {

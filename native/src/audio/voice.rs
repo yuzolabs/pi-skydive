@@ -176,13 +176,6 @@ fn spawn_worker(
                         }));
                         break;
                     }
-                    Some(CaptureMessage::Closed) => {
-                        let _ = sender.send(WorkerMessage::Event(VoiceEvent::AudioError {
-                            code: "capture_closed".to_string(),
-                            message: "audio capture stopped unexpectedly".to_string(),
-                        }));
-                        break;
-                    }
                     None => {}
                 }
             }
@@ -205,6 +198,7 @@ pub struct VoiceRuntime {
 }
 
 impl VoiceRuntime {
+    #[cfg(test)]
     pub fn new(factory: Arc<dyn CaptureFactory>) -> Self {
         Self::with_hooks(factory, None)
     }

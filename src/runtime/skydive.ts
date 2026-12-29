@@ -24,6 +24,8 @@ import type {
   AudioDevicesData,
   ListWindowsData,
   ObservationData,
+  SpeakData,
+  SpeechStatusData,
   VoiceStatusData,
 } from "../ipc/protocol";
 import { IpcError, IpcSession } from "../ipc/session";
@@ -97,6 +99,20 @@ export interface SkydiveRuntimeOptions {
   readonly desktopTransport?: DesktopInputTransport;
   readonly browserProfileBaseDir?: string;
   readonly reobserveWindow?: (hwnd: number) => Promise<void>;
+}
+
+export interface SpeechConfigureInput {
+  readonly whisperBin?: string;
+  readonly whisperModel?: string;
+  readonly piperJaBin?: string;
+  readonly piperJaModel?: string;
+  readonly piperJaConfig?: string;
+  readonly piperEnBin?: string;
+  readonly piperEnModel?: string;
+  readonly piperEnConfig?: string;
+  readonly appdataDir?: string;
+  readonly recognitionLanguage?: "ja" | "en" | "auto";
+  readonly outputLanguage?: "ja" | "en";
 }
 
 export interface DesktopToolRuntime {
@@ -315,12 +331,99 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
   }
 
   handleVoiceAudioError(code: string, message: string): void {
+    if (code === "recognition_failed") {
+      this.voiceController.recognitionFailed();
+      this.notify({
+        message: `Skydive recognition failed: ${message}`,
+        level: "warning",
+      });
+      return;
+    }
     this.voiceController.stop();
     this.stopController.stop("emergency_stop");
     this.notify({
       message: `Skydive audio stopped (${code}): ${message}`,
       level: "warning",
     });
+  }
+
+  handleVoicePlaybackError(message: string): void {
+    this.voiceController.responseFailed();
+    this.notify({ message: `Skydive speech playback failed: ${message}`, level: "warning" });
+  }
+
+  notifyVoiceTurnCompleted(): void {
+    this.voiceController.turnCompleted();
+  }
+
+  async configureSpeech(config: SpeechConfigureInput): Promise<SpeechStatusData> {
+    const session = await this.ensureSession();
+    const params: Record<string, unknown> = {};
+    const assign = (key: string, value: string | undefined): void => {
+      if (value !== undefined) {
+        params[key] = value;
+      }
+    };
+    assign("whisper_bin", config.whisperBin);
+    assign("whisper_model", config.whisperModel);
+    assign("piper_ja_bin", config.piperJaBin);
+    assign("piper_ja_model", config.piperJaModel);
+    assign("piper_ja_config", config.piperJaConfig);
+    assign("piper_en_bin", config.piperEnBin);
+    assign("piper_en_model", config.piperEnModel);
+    assign("piper_en_config", config.piperEnConfig);
+    assign("appdata_dir", config.appdataDir);
+    assign("recognition_language", config.recognitionLanguage);
+    assign("output_language", config.outputLanguage);
+    const result = await session.sendCommand({
+      commandId: randomUUID(),
+      kind: "speech_configure",
+      params,
+    });
+    if (result.kind !== "speech_configure") {
+      throw new IpcError(
+        "invalid_response",
+        "native returned an unexpected speech_configure response",
+      );
+    }
+    return result.data;
+  }
+
+  async speechStatus(): Promise<SpeechStatusData> {
+    const session = await this.ensureSession();
+    const result = await session.sendCommand({ commandId: randomUUID(), kind: "speech_status" });
+    if (result.kind !== "speech_status") {
+      throw new IpcError(
+        "invalid_response",
+        "native returned an unexpected speech_status response",
+      );
+    }
+    return result.data;
+  }
+
+  async speak(text: string, language?: "ja" | "en"): Promise<SpeakData> {
+    const session = await this.ensureSession();
+    const result = await session.sendCommand({
+      commandId: randomUUID(),
+      kind: "speak",
+      params: language === undefined ? { text } : { text, language },
+    });
+    if (result.kind !== "speak") {
+      throw new IpcError("invalid_response", "native returned an unexpected speak response");
+    }
+    return result.data;
+  }
+
+  async cancelSpeech(): Promise<void> {
+    const session = this.session;
+    if (session === null || session.state !== "ready") {
+      return;
+    }
+    try {
+      await session.sendCommand({ commandId: randomUUID(), kind: "cancel_speech" });
+    } catch {
+      // The helper may already be stopped or gone.
+    }
   }
 
   notifyVoiceExecuting(): void {
@@ -359,6 +462,9 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     readonly generation: number;
   }): Promise<SpeechFinalOutcome & { readonly reobserved?: boolean }> {
     const outcome = this.voiceController.speechFinal(input);
+    if (outcome.kind === "instruction" && outcome.text.trim().length === 0) {
+      return outcome;
+    }
     if (outcome.kind !== "correction") {
       return outcome;
     }
@@ -439,6 +545,18 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
       },
       onAudioError: (event) => {
         this.handleVoiceAudioError(event.code, event.message);
+      },
+      onPlaybackStarted: () => {
+        this.notifyVoiceSpeaking();
+      },
+      onPlaybackFinished: () => {
+        this.notifyVoiceResponseFinished();
+      },
+      onPlaybackCancelled: () => {
+        this.notifyVoiceResponseFinished();
+      },
+      onPlaybackError: (event) => {
+        this.handleVoicePlaybackError(event.message);
       },
     });
     this.session = session;

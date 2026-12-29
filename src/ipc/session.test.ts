@@ -478,3 +478,97 @@ describe("IpcSession voice events and commands", () => {
     expect(session.collectedProtocolErrors).toHaveLength(1);
   });
 });
+
+describe("IpcSession speech commands and playback events", () => {
+  test("parses speech status, speak and cancel responses", async () => {
+    const peer = createPeer();
+    const session = createSession(peer);
+    await session.connect();
+    peer.onCommand = (message) => {
+      if (message.kind === "speech_status" || message.kind === "speech_configure") {
+        peer.respond({
+          type: "response",
+          command_id: message.command_id,
+          status: "ok",
+          data: {
+            recognition_ready: true,
+            synthesis_ready: true,
+            output_language: "ja",
+            playback_active: false,
+          },
+        });
+        return true;
+      }
+      if (message.kind === "speak") {
+        peer.respond({
+          type: "response",
+          command_id: message.command_id,
+          status: "ok",
+          data: { playback_id: 3 },
+        });
+        return true;
+      }
+      if (message.kind === "cancel_speech") {
+        peer.respond({ type: "response", command_id: message.command_id, status: "ok" });
+        return true;
+      }
+      return false;
+    };
+    const status = await session.sendCommand({ commandId: "cmd-1", kind: "speech_status" });
+    expect(status).toEqual({
+      commandId: "cmd-1",
+      status: "ok",
+      kind: "speech_status",
+      data: {
+        recognition_ready: true,
+        synthesis_ready: true,
+        output_language: "ja",
+        playback_active: false,
+      },
+    });
+    const speak = await session.sendCommand({
+      commandId: "cmd-2",
+      kind: "speak",
+      params: { text: "こんにちは", language: "ja" },
+    });
+    expect(speak).toEqual({
+      commandId: "cmd-2",
+      status: "ok",
+      kind: "speak",
+      data: { playback_id: 3 },
+    });
+    const cancel = await session.sendCommand({ commandId: "cmd-3", kind: "cancel_speech" });
+    expect(cancel).toEqual({ commandId: "cmd-3", status: "ok", kind: "cancel_speech" });
+  });
+
+  test("dispatches playback events for the current session", async () => {
+    const peer = createPeer();
+    const events: string[] = [];
+    const session = new IpcSession(peer.transport, {
+      sessionId: "session-1",
+      extensionVersion: "0.1.0",
+      onPlaybackStarted: (event) => events.push(`started:${event.playback_id}`),
+      onPlaybackFinished: (event) => events.push(`finished:${event.playback_id}`),
+      onPlaybackCancelled: (event) => events.push(`cancelled:${event.playback_id}`),
+      onPlaybackError: (event) => events.push(`error:${event.playback_id}:${event.message}`),
+    });
+    await session.connect();
+    peer.respond({ type: "playback_started", session_id: "session-1", playback_id: 1 });
+    peer.respond({ type: "playback_finished", session_id: "session-1", playback_id: 1 });
+    peer.respond({ type: "playback_cancelled", session_id: "session-1", playback_id: 2 });
+    peer.respond({
+      type: "playback_error",
+      session_id: "session-1",
+      playback_id: 3,
+      message: "audio device missing",
+    });
+    peer.respond({ type: "playback_started", session_id: "other", playback_id: 4 });
+    expect(events).toEqual([
+      "started:1",
+      "finished:1",
+      "cancelled:2",
+      "error:3:audio device missing",
+    ]);
+    expect(session.collectedProtocolErrors).toHaveLength(1);
+  });
+});

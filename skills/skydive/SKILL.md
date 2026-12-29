@@ -25,7 +25,7 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 ## 現在の機能範囲
 
 - ネイティブヘルパーは Windows のウィンドウ列挙、ディスプレイと DPI 情報、Cua Driver 経由の UI Automation 観察、クリック透過 HUD（枠・矢印・ラベル）を実装済み。HUD はウィンドウ移動に追従し、最小化・非表示・Cloaked・リサイズ・対象消失時は破棄する。
-- デスクトップと専用ブラウザの実操作は統合済み。ネイティブヘルパーでライブ音声キャプチャとリアルタイム VAD（`native/src/audio/`）を実装済み。音声イベントで駆動できる割り込み・一時停止制御と状態機械（`src/voice/interruption.ts`）も実装済み。一方、音声コマンド（`/skydive voice ...`）、ASR/TTS、Silero ONNX 統合、Pi 音声会話統合はまだ未実装。
+- デスクトップと専用ブラウザの実操作は統合済み。ネイティブヘルパーでライブ音声キャプチャとリアルタイム VAD（`native/src/audio/`）、ローカル音声認識・音声合成・再生ランタイム（`native/src/audio/speech.rs`、`native/src/audio/playback.rs`）を実装済み。音声イベントで駆動できる割り込み・一時停止制御と状態機械（`src/voice/interruption.ts`）も実装済み。一方、音声コマンド（`/skydive voice ...`）、Silero ONNX 統合、Pi 音声会話統合、自動資産解決および署名済み資産検証との接続はまだ未実装。
 - 承認制御（`src/approval/`）と共通操作ゲート（`src/operation/`）を実装済み。承認モードやフル操作モードへの昇格はモデルが呼べるツールとして公開せず、`/skydive mode` のみで切り替える。
 
 ## ツール一覧
@@ -81,6 +81,16 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 - 拡張ランタイムは `audio_error` を受け取ると音声モードと操作を停止して最終承認モードへ戻し、ユーザーに通知する。`speech_started` / `speech_final` は割り込み制御へ転送し、`speech_final` は `text` が存在する場合のみ発話処理を起動する。
 - 音声コマンド（`/skydive voice ...`）および Pi 会話統合は未実装。
 
+## ローカル音声認識・音声合成と再生（`native/src/audio/`）
+
+- `playback.rs`: Windows winmm `waveOut` による 16kHz モノラル PCM の再生と、`waveOutReset` によるキャンセルを行う。非 Windows 環境ではエラーを返す。
+- `speech.rs`: `SpeechRuntime`、`SpeechRecognizer` / `SpeechSynthesizer` トレイト、WAV のエンコード/デコード、日本語文字に基づく `detect_language` ヒューリスティックを実装する。`WhisperCliRecognizer` は発話ごとに一時 WAV を作成して `whisper-cli.exe` を呼び出し、`PiperCliSynthesizer` は発話ごとに一時 WAV を作成して Piper CLI を呼び出す。バックグラウンド認識スレッドと、古い再生イベントを破棄しつつ新規 `speak` で前の再生をキャンセルするバックグラウンド再生スレッドを持つ。
+- 資産パスは `speech_configure` コマンドで外部から指定する。自動資産解決および署名済み資産検証との接続は未実装。
+- `voice_stop`、停止イベント、`shutdown`、セッション破棄は再生をキャンセルする。
+- 拡張ランタイムは `configureSpeech`、`speechStatus`、`speak`、`cancelSpeech` を提供する。再生開始は `Speaking` 状態へ、終了・キャンセルは `Listening` 状態へ戻り、再生エラーは操作を停止せずに警告を通知する。
+- 実資産での検証は既存のオフライン音声検証スクリプトで行う。単体テストはフェイクエンジンを使用しており、ダウンロード済み資産を使った実 CLI/モデル呼び出しは単体テストでは未検証。
+- 音声コマンド（`/skydive voice ...`）および Pi 会話統合は未実装。
+
 ## 承認制御と送信許可
 
 - 承認制御は `src/approval/` にあり、最終承認モードとフル操作モード、操作承認、送信許可を区別する。
@@ -104,7 +114,7 @@ Cua Driver は環境変数 `SKYDIVE_CUA_DRIVER` または `CUA_DRIVER_PATH`、�
 
 ## IPC プロトコルと安全停止
 
-- 接続直後に `hello` と `hello_ack` でプロトコル版（現在 `3`）を照合する。
+- 接続直後に `hello` と `hello_ack` でプロトコル版（現在 `4`）を照合する。
 - 境界は TypeBox で検証する。
 - コマンドは以下のフィールドを持つ:
   - `command_id`
@@ -121,10 +131,16 @@ Cua Driver は環境変数 `SKYDIVE_CUA_DRIVER` または `CUA_DRIVER_PATH`、�
   - `voice_start`: 任意引数 `device_id` を受け取り、マイクを開いて `{ active, device_id?, device_name?, speaking }` を返す。失敗時はエラーコード `audio_failed` を返す。
   - `voice_stop`: マイクを解放し、現在のステータスを返す。
   - `voice_status`: 現在のステータスを返す。
+- ネイティブヘルパーは音声認識・音声合成・再生用に以下のコマンドに対応する:
+  - `speech_configure`: すべて任意の文字列引数 `whisper_bin`、`whisper_model`、`piper_ja_bin`、`piper_ja_model`、`piper_ja_config`、`piper_en_bin`、`piper_en_model`、`piper_en_config`、`appdata_dir`、`recognition_language`（`auto`/`ja`/`en`）、`output_language`（`ja`/`en`）を受け取り、`{ recognition_ready, synthesis_ready, output_language, playback_active }` を返す。
+  - `speech_status`: 同じステータスオブジェクト `{ recognition_ready, synthesis_ready, output_language, playback_active }` を返す。
+  - `speak`: `text`（空不可、最大 10000 文字）と任意の `language` を受け取り、`{ playback_id }` を返す。エラー時はコード `speech_failed` または `invalid_message` を返す。
+  - `cancel_speech`: 現在の再生をキャンセルする。
 - ネイティブヘルパーは以下の音声関連イベントを送出する:
   - `speech_started`: `session_id`、`utterance_id` を持つ。
-  - `speech_final`: `session_id`、`utterance_id`、任意の `text`、認識用に予約された `language` を持つ。
-  - `audio_error`: `session_id`、`code`、`message` を持つ。
+  - `speech_final`: `session_id`、`utterance_id` を持つ。認識完了後は `text` と `language` を含み、音声認識が未設定の場合は従来どおり `text` なしで送出する。
+  - `audio_error`: `session_id`、`code`、`message` を持つ。認識失敗時はコード `recognition_failed` を使用する。
+  - `playback_started` / `playback_finished` / `playback_cancelled` / `playback_error`: `playback_id` と `message` を持つ。
 - 停止イベント（`speech_started`、`physical_takeover`、`emergency_stop`、`transport_closed`）は応答を待たずに処理し、割り込み世代を更新して保留中のコマンドを無効化する。終端停止イベントでは以後のコマンドを拒否する。
 - 音声割り込み状態機械（`src/voice/interruption.ts`）は `Idle`、`Listening`、`Executing`、`Speaking`、`Interrupted`、`Recognizing`、`Reobserving`、`Paused`、`Stopped` を持つ。`Executing` / `Speaking` 中の音声開始は割り込みを起こし、`Listening` 中の音声開始は認識のみ開始する。音声確定時は発話を分類し、訂正（`違う`、`じゃなくて`、`の方`、英語の wrong/instead/no など）は `Reobserving` へ移して新規入力を実行せずに再観察を起動し、停止依頼（`止めて`、`Stop`、`待って` など）と不明な発話は `Paused` にとどめてユーザーの再開操作を待つ。古い割り込み世代の認識結果は無視する。
 - `session_shutdown`、`/reload`、親プロセスの異常終了、通信断で子プロセスを安全に終了する。ネイティブ側は標準入力の EOF で終了する。

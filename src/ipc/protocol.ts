@@ -2,7 +2,7 @@ import type { Static } from "typebox";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 const Id = Type.String({ minLength: 1 });
 const Generation = Type.Integer({ minimum: 0 });
@@ -45,6 +45,10 @@ export const CommandKindSchema = Type.Union([
   Type.Literal("voice_start"),
   Type.Literal("voice_stop"),
   Type.Literal("voice_status"),
+  Type.Literal("speech_configure"),
+  Type.Literal("speech_status"),
+  Type.Literal("speak"),
+  Type.Literal("cancel_speech"),
   Type.Literal("shutdown"),
 ]);
 export type CommandKind = Static<typeof CommandKindSchema>;
@@ -202,6 +206,49 @@ export const SpeechFinalEventSchema = Type.Object({
 });
 export type SpeechFinalEvent = Static<typeof SpeechFinalEventSchema>;
 
+export const SpeechStatusDataSchema = Type.Object({
+  recognition_ready: Type.Boolean(),
+  synthesis_ready: Type.Boolean(),
+  output_language: Type.String({ minLength: 1 }),
+  playback_active: Type.Boolean(),
+});
+export type SpeechStatusData = Static<typeof SpeechStatusDataSchema>;
+
+export const SpeakDataSchema = Type.Object({
+  playback_id: Type.Integer({ minimum: 0 }),
+});
+export type SpeakData = Static<typeof SpeakDataSchema>;
+
+const PlaybackEventBase = {
+  session_id: Id,
+  playback_id: Type.Integer({ minimum: 0 }),
+};
+
+export const PlaybackStartedEventSchema = Type.Object({
+  type: Type.Literal("playback_started"),
+  ...PlaybackEventBase,
+});
+export type PlaybackStartedEvent = Static<typeof PlaybackStartedEventSchema>;
+
+export const PlaybackFinishedEventSchema = Type.Object({
+  type: Type.Literal("playback_finished"),
+  ...PlaybackEventBase,
+});
+export type PlaybackFinishedEvent = Static<typeof PlaybackFinishedEventSchema>;
+
+export const PlaybackCancelledEventSchema = Type.Object({
+  type: Type.Literal("playback_cancelled"),
+  ...PlaybackEventBase,
+});
+export type PlaybackCancelledEvent = Static<typeof PlaybackCancelledEventSchema>;
+
+export const PlaybackErrorEventSchema = Type.Object({
+  type: Type.Literal("playback_error"),
+  ...PlaybackEventBase,
+  message: Type.String(),
+});
+export type PlaybackErrorEvent = Static<typeof PlaybackErrorEventSchema>;
+
 export const AudioErrorEventSchema = Type.Object({
   type: Type.Literal("audio_error"),
   session_id: Id,
@@ -221,6 +268,10 @@ export const NativeMessageSchema = Type.Union([
   SpeechStartedEventSchema,
   SpeechFinalEventSchema,
   AudioErrorEventSchema,
+  PlaybackStartedEventSchema,
+  PlaybackFinishedEventSchema,
+  PlaybackCancelledEventSchema,
+  PlaybackErrorEventSchema,
 ]);
 export type NativeMessage = Static<typeof NativeMessageSchema>;
 
@@ -276,6 +327,9 @@ export type CommandDataResult =
   | { kind: "voice_start"; data: VoiceStatusData }
   | { kind: "voice_stop"; data: VoiceStatusData }
   | { kind: "voice_status"; data: VoiceStatusData }
+  | { kind: "speech_configure"; data: SpeechStatusData }
+  | { kind: "speech_status"; data: SpeechStatusData }
+  | { kind: "speak"; data: SpeakData }
   | {
       kind:
         | "ping"
@@ -284,6 +338,7 @@ export type CommandDataResult =
         | "desktop_act"
         | "emergency_stop"
         | "resume"
+        | "cancel_speech"
         | "shutdown";
     };
 
@@ -320,12 +375,26 @@ export function parseCommandData(
       }
       return { ok: true, value: { kind, data: value } };
     }
+    case "speech_configure":
+    case "speech_status": {
+      if (!Value.Check(SpeechStatusDataSchema, value)) {
+        return { ok: false, error: "response data does not match the speech status schema" };
+      }
+      return { ok: true, value: { kind, data: value } };
+    }
+    case "speak": {
+      if (!Value.Check(SpeakDataSchema, value)) {
+        return { ok: false, error: "response data does not match the speak schema" };
+      }
+      return { ok: true, value: { kind, data: value } };
+    }
     case "ping":
     case "show_hud":
     case "clear_hud":
     case "desktop_act":
     case "emergency_stop":
     case "resume":
+    case "cancel_speech":
     case "shutdown":
       return { ok: true, value: { kind } };
     default: {
