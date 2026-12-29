@@ -287,15 +287,24 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     return result.data;
   }
 
-  async startVoiceCapture(options: { readonly deviceId?: string } = {}): Promise<VoiceStatusData> {
+  async startVoiceCapture(
+    options: { readonly deviceId?: string; readonly aecEnabled?: boolean } = {},
+  ): Promise<VoiceStatusData> {
     if (this.stopController.isStopped) {
       throw new IpcError("stopped", "operations are stopped; run /skydive start to resume");
     }
     const session = await this.ensureSession();
+    const params: Record<string, unknown> = {};
+    if (options.deviceId !== undefined) {
+      params.device_id = options.deviceId;
+    }
+    if (options.aecEnabled !== undefined) {
+      params.aec_enabled = options.aecEnabled;
+    }
     const result = await session.sendCommand({
       commandId: randomUUID(),
       kind: "voice_start",
-      params: options.deviceId === undefined ? {} : { device_id: options.deviceId },
+      params,
     });
     if (result.kind !== "voice_start") {
       throw new IpcError("invalid_response", "native returned an unexpected voice_start response");
@@ -450,6 +459,7 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     this.interruptedBrowserTabId = this.lastBrowserTabId;
     this.lastObservation = null;
     this.stopController.interrupt("speech_started");
+    void this.cancelSpeech();
     const generation = await this.desktopTransport.interrupt("speech_started");
     if (generation !== undefined) {
       this.session?.adoptInterruptGeneration(generation);

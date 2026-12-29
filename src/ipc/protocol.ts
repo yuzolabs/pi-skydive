@@ -187,6 +187,8 @@ export const VoiceStatusDataSchema = Type.Object({
   device_id: Type.Optional(Id),
   device_name: Type.Optional(Type.String()),
   speaking: Type.Boolean(),
+  aec_active: Type.Optional(Type.Boolean()),
+  barge_in: Type.Optional(Type.Boolean()),
 });
 export type VoiceStatusData = Static<typeof VoiceStatusDataSchema>;
 

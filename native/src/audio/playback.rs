@@ -1,8 +1,13 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 pub trait AudioPlayer: Send + Sync {
-    fn play(&self, pcm: &[i16], cancel: &Arc<AtomicBool>) -> Result<(), String>;
+    fn play(
+        &self,
+        pcm: &[i16],
+        cancel: &Arc<AtomicBool>,
+        position: &Arc<AtomicU64>,
+    ) -> Result<(), String>;
 }
 
 #[cfg(windows)]
@@ -10,7 +15,7 @@ mod windows_player {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
     use std::time::Duration;
 
@@ -24,6 +29,9 @@ mod windows_player {
     const WAVE_MAPPER: Uint = 0xFFFF_FFFF;
     const CALLBACK_NULL: usize = 0;
     const WHDR_DONE: Uint = 0x0000_0001;
+    const TIME_MS: u32 = 1;
+    const TIME_SAMPLES: u32 = 2;
+    const TIME_BYTES: u32 = 4;
     const SAMPLE_RATE: u32 = 16_000;
     const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
@@ -50,6 +58,12 @@ mod windows_player {
         dw_reserved: usize,
     }
 
+    #[repr(C)]
+    struct MmTime {
+        w_type: u32,
+        data: [u32; 2],
+    }
+
     #[link(name = "winmm")]
     unsafe extern "system" {
         fn waveOutOpen(
@@ -65,16 +79,44 @@ mod windows_player {
         fn waveOutWrite(handle: Hwaveout, header: *mut WaveHdr, size: Uint) -> Mmresult;
         fn waveOutReset(handle: Hwaveout) -> Mmresult;
         fn waveOutClose(handle: Hwaveout) -> Mmresult;
+        fn waveOutGetPosition(handle: Hwaveout, time: *mut MmTime, size: Uint) -> Mmresult;
     }
 
     fn header_size() -> Uint {
         size_of::<WaveHdr>() as Uint
     }
 
+    fn update_position(handle: Hwaveout, position: &Arc<AtomicU64>) {
+        let mut time = MmTime {
+            w_type: TIME_SAMPLES,
+            data: [0, 0],
+        };
+        // SAFETY: `time` is a valid writable MMTIME buffer of the declared size.
+        let result =
+            unsafe { waveOutGetPosition(handle, &raw mut time, size_of::<MmTime>() as Uint) };
+        if result != 0 {
+            return;
+        }
+        let samples = match time.w_type {
+            TIME_SAMPLES => u64::from(time.data[0]),
+            TIME_MS => u64::from(time.data[0]) * u64::from(SAMPLE_RATE) / 1_000,
+            TIME_BYTES => u64::from(time.data[0]) / 2,
+            _ => 0,
+        };
+        if samples > 0 {
+            position.store(samples, Ordering::SeqCst);
+        }
+    }
+
     pub struct WindowsPlayer;
 
     impl AudioPlayer for WindowsPlayer {
-        fn play(&self, pcm: &[i16], cancel: &Arc<AtomicBool>) -> Result<(), String> {
+        fn play(
+            &self,
+            pcm: &[i16],
+            cancel: &Arc<AtomicBool>,
+            position: &Arc<AtomicU64>,
+        ) -> Result<(), String> {
             if pcm.is_empty() {
                 return Ok(());
             }
@@ -135,6 +177,7 @@ mod windows_player {
                 return Err(format!("waveOutWrite failed with code {write_result}"));
             }
             loop {
+                update_position(handle, position);
                 if cancel.load(Ordering::SeqCst) {
                     // SAFETY: `handle` is an open output device playing this header.
                     unsafe {
@@ -147,6 +190,7 @@ mod windows_player {
                 }
                 thread::sleep(POLL_INTERVAL);
             }
+            update_position(handle, position);
             // SAFETY: the header was prepared and is no longer queued after reset/done.
             unsafe {
                 let _ = waveOutUnprepareHeader(handle, header.as_mut(), header_size());
@@ -172,7 +216,12 @@ struct UnsupportedPlayer;
 
 #[cfg(not(windows))]
 impl AudioPlayer for UnsupportedPlayer {
-    fn play(&self, _pcm: &[i16], _cancel: &Arc<AtomicBool>) -> Result<(), String> {
+    fn play(
+        &self,
+        _pcm: &[i16],
+        _cancel: &Arc<AtomicBool>,
+        _position: &Arc<AtomicU64>,
+    ) -> Result<(), String> {
         Err("audio playback requires Windows".to_string())
     }
 }

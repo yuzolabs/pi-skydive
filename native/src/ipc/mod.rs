@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use json::{JsonObject, JsonValue, object_to_json, parse_object};
 
+use crate::audio::aec::PlaybackReference;
 use crate::audio::capture::{CaptureFactory, default_capture_factory};
 use crate::audio::speech::SpeechRuntime;
 use crate::audio::voice::{VoiceInterruptHook, VoiceRuntime};
@@ -74,7 +75,9 @@ impl NativeSession {
         let paused = Arc::new(AtomicBool::new(false));
         let interrupt_counter = Arc::new(AtomicU64::new(0));
         let operation_active = Arc::new(AtomicBool::new(false));
-        let speech = SpeechRuntime::new();
+        let reference = PlaybackReference::new();
+        let mut speech = SpeechRuntime::new();
+        speech.set_playback_reference(reference.clone());
         let speech_cancel = speech.cancel_handle();
         let speech_playing = speech.playback_active_flag();
         let hook_paused = Arc::clone(&paused);
@@ -102,7 +105,7 @@ impl NativeSession {
             operation_active,
             observations: ObservationStore::new(),
             hud: HudService::new(),
-            voice: VoiceRuntime::with_hooks(factory, Some(hook)),
+            voice: VoiceRuntime::with_hooks_and_reference(factory, Some(hook), reference),
             speech,
         }
     }

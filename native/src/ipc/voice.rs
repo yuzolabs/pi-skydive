@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::json::{JsonObject, JsonValue, object_to_json};
-use super::{NativeSession, Outgoing, string_param};
+use super::{NativeSession, Outgoing, bool_param, string_param};
 
 use crate::audio::pipeline::Language;
 use crate::audio::speech::{SpeechConfig, SpeechEvent, SpeechStatus};
@@ -49,8 +49,13 @@ pub(super) fn handle_audio_command(
         }
         "voice_start" => {
             let device_id = string_param(params, "device_id").map(ToString::to_string);
+            let aec_enabled = bool_param(params, "aec_enabled");
             match session.voice.start(device_id) {
-                Ok(status) => {
+                Ok(_) => {
+                    if let Some(enabled) = aec_enabled {
+                        session.voice.set_aec_enabled(enabled);
+                    }
+                    let status = session.voice.status();
                     vec![session.ok_response_with_data(command_id, voice_status_to_json(&status))]
                 }
                 Err(message) => {
@@ -270,6 +275,8 @@ fn voice_status_to_json(status: &VoiceStatus) -> JsonValue {
     let mut map = JsonObject::new();
     map.insert("active".to_string(), JsonValue::Bool(status.active));
     map.insert("speaking".to_string(), JsonValue::Bool(status.speaking));
+    map.insert("aec_active".to_string(), JsonValue::Bool(status.aec_active));
+    map.insert("barge_in".to_string(), JsonValue::Bool(status.barge_in));
     if let Some(device_id) = &status.device_id {
         map.insert(
             "device_id".to_string(),
@@ -570,6 +577,7 @@ mod tests {
                 &self,
                 _pcm: &[i16],
                 _cancel: &Arc<std::sync::atomic::AtomicBool>,
+                _position: &Arc<std::sync::atomic::AtomicU64>,
             ) -> Result<(), String> {
                 Ok(())
             }

@@ -90,4 +90,43 @@ describe("SkydiveRuntime speech wiring", () => {
     expect(notifications[0]?.level).toBe("warning");
     expect(notifications[0]?.message).toContain("device missing");
   });
+
+  test("passes device and AEC options to voice_start", async () => {
+    const commands: Array<{ kind: string; params?: Record<string, unknown> }> = [];
+    const runtime = new SkydiveRuntime(() => {}, { desktopTransport: createTransport() });
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    const fakeSession = {
+      state: "ready",
+      sendCommand: async (input: {
+        commandId: string;
+        kind: string;
+        params?: Record<string, unknown>;
+      }) => {
+        commands.push({
+          kind: input.kind,
+          ...(input.params === undefined ? {} : { params: input.params }),
+        });
+        return {
+          commandId: input.commandId,
+          status: "ok",
+          kind: "voice_start",
+          data: {
+            active: true,
+            speaking: false,
+            device_id: "input:0",
+            device_name: "Mic",
+            aec_active: false,
+            barge_in: false,
+          },
+        };
+      },
+    };
+    (runtime as unknown as { session: unknown }).session = fakeSession;
+    const status = await runtime.startVoiceCapture({ deviceId: "input:0", aecEnabled: false });
+    expect(status.active).toBe(true);
+    expect(status.aec_active).toBe(false);
+    expect(commands).toEqual([
+      { kind: "voice_start", params: { device_id: "input:0", aec_enabled: false } },
+    ]);
+  });
 });

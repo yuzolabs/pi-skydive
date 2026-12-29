@@ -149,6 +149,11 @@ impl VoiceActivityGate {
         self.vad.process_frame(frame)
     }
 
+    pub fn process_frame_allowing_speech(&mut self, frame: &[i16]) -> Option<VadEvent> {
+        let _ = self.suppressor.is_suppressed();
+        self.vad.process_frame(frame)
+    }
+
     pub fn reset_vad(&mut self) {
         self.vad.reset();
     }
