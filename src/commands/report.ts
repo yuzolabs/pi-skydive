@@ -39,10 +39,134 @@ export function reportSettings(runtime: SkydiveRuntime): void {
     runtime.sendDestination === null
       ? "none"
       : `${runtime.sendDestination.providerId}/${runtime.sendDestination.modelId}`;
+  const voice = runtime.voiceSettings();
   runtime.notifyUser({
-    message: `Skydive settings: approval_mode=${mode} voice=off send_permission=${sendPermission} destination=${destination}`,
+    message: `Skydive settings: approval_mode=${mode} voice_state=${runtime.voiceState} voice_output_language=${voice.outputLanguage} voice_device=${voice.deviceId ?? "default"} voice_aec=${voice.aecEnabled ? "on" : "off"} send_permission=${sendPermission} destination=${destination}`,
     level: "info",
   });
+}
+
+export async function reportVoice(runtime: SkydiveRuntime, args: readonly string[]): Promise<void> {
+  const action = args[0] ?? "status";
+  switch (action) {
+    case "start": {
+      try {
+        const { voice, speech } = await runtime.startVoiceMode();
+        runtime.notifyUser({
+          message: `Skydive voice started: active=${voice.active} device=${voice.device_name ?? voice.device_id ?? "default"} aec=${voice.aec_active ?? "unknown"} recognition_ready=${speech.recognition_ready} synthesis_ready=${speech.synthesis_ready} output_language=${speech.output_language}`,
+          level: "info",
+        });
+      } catch (error) {
+        runtime.notifyUser({
+          message: `Skydive voice start failed: ${errorMessage(error)}`,
+          level: "error",
+        });
+      }
+      return;
+    }
+    case "stop": {
+      try {
+        const status = await runtime.stopVoiceMode();
+        runtime.notifyUser({
+          message: `Skydive voice stopped: active=${status.active}`,
+          level: "info",
+        });
+      } catch (error) {
+        runtime.notifyUser({
+          message: `Skydive voice stop failed: ${errorMessage(error)}`,
+          level: "error",
+        });
+      }
+      return;
+    }
+    case "resume": {
+      try {
+        const outcome = await runtime.resumeVoiceInterruption();
+        runtime.notifyUser({
+          message: `Skydive voice resumed: state=${outcome.state}`,
+          level: "info",
+        });
+      } catch (error) {
+        runtime.notifyUser({
+          message: `Skydive voice resume failed: ${errorMessage(error)}`,
+          level: "error",
+        });
+      }
+      return;
+    }
+    case "status": {
+      try {
+        const { voice, speech } = await runtime.voiceModeStatus();
+        runtime.notifyUser({
+          message: `Skydive voice: state=${runtime.voiceState} active=${voice.active} device=${voice.device_name ?? voice.device_id ?? "none"} speaking=${voice.speaking} aec=${voice.aec_active ?? "unknown"} barge_in=${voice.barge_in ?? "unknown"} recognition_ready=${speech.recognition_ready} synthesis_ready=${speech.synthesis_ready} output_language=${speech.output_language} playback_active=${speech.playback_active}`,
+          level: "info",
+        });
+      } catch (error) {
+        runtime.notifyUser({
+          message: `Skydive voice status failed: ${errorMessage(error)}`,
+          level: "error",
+        });
+      }
+      return;
+    }
+    case "language": {
+      const language = args[1];
+      if (language !== "ja" && language !== "en") {
+        runtime.notifyUser({
+          message: "usage: /skydive voice language <ja|en>",
+          level: "warning",
+        });
+        return;
+      }
+      try {
+        const status = await runtime.setVoiceOutputLanguage(language);
+        runtime.notifyUser({
+          message: `Skydive voice output language: ${language}${status === null ? "" : ` synthesis_ready=${status.synthesis_ready}`}`,
+          level: "info",
+        });
+      } catch (error) {
+        runtime.notifyUser({
+          message: `Skydive voice language failed: ${errorMessage(error)}`,
+          level: "error",
+        });
+      }
+      return;
+    }
+    case "device": {
+      const requested = args[1];
+      try {
+        if (requested === undefined || requested === "list") {
+          const devices = await runtime.listAudioDevices();
+          const current = runtime.voiceSettings().deviceId ?? "default";
+          const lines = devices.inputs.map(
+            (device) => `${device.is_default ? "*" : " "} ${device.id} ${device.name}`,
+          );
+          runtime.notifyUser({
+            message: `Skydive voice devices (current=${current}): ${lines.join(", ") || "none"}`,
+            level: "info",
+          });
+          return;
+        }
+        const status = await runtime.setVoiceDevice(requested);
+        runtime.notifyUser({
+          message: `Skydive voice device set: ${requested}${status === null ? "" : ` active=${status.active} device=${status.device_name ?? requested}`}`,
+          level: "info",
+        });
+      } catch (error) {
+        runtime.notifyUser({
+          message: `Skydive voice device failed: ${errorMessage(error)}`,
+          level: "error",
+        });
+      }
+      return;
+    }
+    default:
+      runtime.notifyUser({
+        message: "usage: /skydive voice <start|stop|resume|status|language|device>",
+        level: "warning",
+      });
+      return;
+  }
 }
 
 export async function reportWindows(runtime: SkydiveRuntime): Promise<void> {

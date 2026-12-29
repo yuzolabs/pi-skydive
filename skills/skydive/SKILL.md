@@ -1,6 +1,6 @@
 ---
 name: skydive
-description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doctor, settings, mode, send, windows, observe, show, hide, guide）、承認制御、IPC プロトコル、検証手順を案内する。`/skydive` や pi-skydive の操作・確認・状態診断を求められたときに使う。
+description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doctor, settings, mode, send, windows, observe, show, hide, guide, voice）、承認制御、IPC プロトコル、検証手順を案内する。`/skydive` や pi-skydive の操作・確認・状態診断を求められたときに使う。
 ---
 
 # pi-skydive 拡張ガイド
@@ -10,10 +10,10 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 ## コマンド
 
 - `/skydive start`: ネイティブヘルパー（Rust の `pi-skydive-native`）を起動し、stdio NDJSON で接続する。すでに起動している場合も一度停止して起動し直す。
-- `/skydive stop`: ヘルパーを停止し、子プロセスを終了する。あわせて最終承認モードへ戻し、許可を破棄する。
+- `/skydive stop`: ヘルパーを停止し、子プロセスを終了する。あわせてマイク・再生・ネイティブヘルパーのリソースを解放し、最終承認モードへ戻して許可を破棄する。
 - `/skydive ping`: 接続中のヘルパーへ ping コマンドを送る。
 - `/skydive doctor`: 状態、セッション ID、ネイティブ版、バイナリパス、割り込み世代、最後の停止理由、プロトコルエラー数、`voice_state`、`voice_generation` を表示する。
-- `/skydive settings`: 現在の設定を表示する（承認モードは `/skydive mode` で切り替え可能、音声は `off` の表示のみ）。
+- `/skydive settings`: 現在の設定を表示する（承認モード、音声状態、出力言語、選択デバイス、AEC の on/off）。
 - `/skydive mode [final|full]`: 引数なしでは Pi の選択ダイアログで承認モードを選ぶ。`full` は確認ダイアログの後にフル操作モードへ切り替え、`final` は最終承認モードへ戻す。
 - `/skydive send`: 現在の観察対象について、現在の送信先（プロバイダー/モデル）への送信許可を確認ダイアログで求める。
 - `/skydive windows`: ウィンドウ一覧を取得する。
@@ -21,11 +21,17 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 - `/skydive show <element_id|selector> [label]`: 指定要素に対してクリック透過 HUD（枠・矢印・ラベル）を表示する。
 - `/skydive hide`: 表示中の HUD を破棄する。
 - `/skydive guide <hwnd> <query>`: 指定ウィンドウ内の対象を観察し、HUD で案内する。
+- `/skydive voice start`: 音声資産を設定し、マイクキャプチャと音声モードを開始する（マイクの開始はユーザーコマンドのみで行う）。
+- `/skydive voice stop`: 音声キャプチャを停止し、再生をキャンセルする。
+- `/skydive voice resume`: 割り込み後や再観察後にユーザーの指示で操作を再開する。
+- `/skydive voice status`: 音声状態、有効状態（active）、デバイス、発話中（speaking）、AEC/バージイン、認識・合成の準備状態、出力言語、再生中（playback active）を表示する。
+- `/skydive voice language ja|en`: 出力音声の言語を設定する。ネイティブセッションが起動中の場合は音声設定も再適用する。
+- `/skydive voice device [list|<id>]`: 入力デバイスの一覧表示またはデバイス選択を行う。音声モードが有効な場合はキャプチャを再起動する。
 
 ## 現在の機能範囲
 
 - ネイティブヘルパーは Windows のウィンドウ列挙、ディスプレイと DPI 情報、Cua Driver 経由の UI Automation 観察、クリック透過 HUD（枠・矢印・ラベル）を実装済み。HUD はウィンドウ移動に追従し、最小化・非表示・Cloaked・リサイズ・対象消失時は破棄する。
-- デスクトップと専用ブラウザの実操作は統合済み。ネイティブヘルパーでライブ音声キャプチャとリアルタイム VAD（`native/src/audio/`）、エコーキャンセラー（`native/src/audio/aec.rs`）によるバージイン、ローカル音声認識・音声合成・再生ランタイム（`native/src/audio/speech.rs`、`native/src/audio/playback.rs`）を実装済み。音声イベントで駆動できる割り込み・一時停止制御と状態機械（`src/voice/interruption.ts`）も実装済み。一方、音声コマンド（`/skydive voice ...`）、Silero ONNX 統合、Pi 音声会話統合、自動資産解決および署名済み資産検証との接続はまだ未実装。
+- デスクトップと専用ブラウザの実操作は統合済み。ネイティブヘルパーでライブ音声キャプチャとリアルタイム VAD（`native/src/audio/`）、エコーキャンセラー（`native/src/audio/aec.rs`）によるバージイン、ローカル音声認識・音声合成・再生ランタイム（`native/src/audio/speech.rs`、`native/src/audio/playback.rs`）を実装済み。音声イベントで駆動する割り込み・一時停止制御と状態機械（`src/voice/interruption.ts`）、音声コマンド（`/skydive voice ...`）、Pi 音声会話統合、環境変数・ローカル配置による音声資産解決も実装済み。一方、Silero ONNX 統合および署名済み資産検証との接続はまだ未実装。
 - 承認制御（`src/approval/`）と共通操作ゲート（`src/operation/`）を実装済み。承認モードやフル操作モードへの昇格はモデルが呼べるツールとして公開せず、`/skydive mode` のみで切り替える。
 
 ## ツール一覧
@@ -81,17 +87,22 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 - 本実装では音声データを永続化せず、外部にも送信しない。
 - 拡張ランタイムは `audio_error` を受け取ると音声モードと操作を停止して最終承認モードへ戻し、ユーザーに通知する。`speech_started` / `speech_final` は割り込み制御へ転送し、`speech_final` は `text` が存在する場合のみ発話処理を起動する。`speech_started` 発生時はネイティブセッションが再生中の音声をキャンセルして `playback_cancelled` を送出し、拡張ランタイムも `cancel_speech` を送信して従来どおり操作を一時停止する。
 - 単体テストでは合成エコーと近端発話を使用している。実機のスピーカーやヘッドセットでの検証（AEC の効果、自己エコーによる誤割り込み、バージイン遅延）はこの環境では未実施。
-- 音声コマンド（`/skydive voice ...`）および Pi 会話統合は未実装。
 
 ## ローカル音声認識・音声合成と再生（`native/src/audio/`）
 
 - `playback.rs`: Windows winmm `waveOut` による 16kHz モノラル PCM の再生と、`waveOutReset` によるキャンセルを行う。非 Windows 環境ではエラーを返す。
 - `speech.rs`: `SpeechRuntime`、`SpeechRecognizer` / `SpeechSynthesizer` トレイト、WAV のエンコード/デコード、日本語文字に基づく `detect_language` ヒューリスティックを実装する。`WhisperCliRecognizer` は発話ごとに一時 WAV を作成して `whisper-cli.exe` を呼び出し、`PiperCliSynthesizer` は発話ごとに一時 WAV を作成して Piper CLI を呼び出す。バックグラウンド認識スレッドと、古い再生イベントを破棄しつつ新規 `speak` で前の再生をキャンセルするバックグラウンド再生スレッドを持つ。再生開始時に共有 `PlaybackReference` を開始し、完了・キャンセル・エラー時に停止する。新規 `speak` または `cancel_playback` は直前の参照バッファも停止する。
-- 資産パスは `speech_configure` コマンドで外部から指定する。自動資産解決および署名済み資産検証との接続は未実装。
+- 資産パスは `speech_configure` コマンドで設定する。拡張ランタイムは環境変数または `native/target/voice-assets` から資産パスを解決する。署名済み資産検証との接続は未実装。
 - `voice_stop`、停止イベント、`shutdown`、セッション破棄は再生をキャンセルする。
 - 拡張ランタイムは `configureSpeech`、`speechStatus`、`speak`、`cancelSpeech` を提供する。再生開始は `Speaking` 状態へ、終了・キャンセルは `Listening` 状態へ戻り、再生エラーは操作を停止せずに警告を通知する。
 - 実資産での検証は既存のオフライン音声検証スクリプトで行う。単体テストはフェイクエンジンを使用しており、ダウンロード済み資産を使った実 CLI/モデル呼び出しは単体テストでは未検証。
-- 音声コマンド（`/skydive voice ...`）および Pi 会話統合は未実装。
+
+## 音声会話統合
+
+- 音声資産は環境変数（`SKYDIVE_WHISPER_BIN`、`SKYDIVE_WHISPER_MODEL`、`SKYDIVE_PIPER_JA_BIN`、`SKYDIVE_PIPER_JA_MODEL`、`SKYDIVE_PIPER_JA_CONFIG`、`SKYDIVE_PIPER_EN_BIN`、`SKYDIVE_PIPER_EN_MODEL`、`SKYDIVE_PIPER_EN_CONFIG`、`SKYDIVE_VOICE_APPDATA`、`SKYDIVE_VOICE_ASSET_ROOT`）で上書きできる。指定がない場合は `package.json` のマニフェストに記載されたファイル名とバイナリディレクトリを使って `native/target/voice-assets` から解決する。資産が不足していても音声キャプチャ自体は開始でき、`/skydive voice status` で認識・合成が未準備（not ready）と表示される。
+- 認識された `speech_final` テキストは割り込み制御（`src/voice/interruption.ts`）で分類する。指示（instruction）は前後空白を除去し、空文字と `/` で始まるスラッシュコマンドを拒否し、最大 2000 文字に切り詰めたうえで、プロンプトテンプレート展開を無効化して Pi へユーザーメッセージとして送信する。古い割り込み世代の認識結果は無視する。訂正は対象を再観察して一時停止を維持し、停止依頼と不明な発話はユーザーが `/skydive voice resume` を実行するまで一時停止を維持する。
+- アシスタント応答の読み上げは `agent_end` で実行する。最後のアシスタントメッセージのテキストコンテンツブロックのみを抽出し（思考ブロックとツール呼び出しは除外）、前後空白除去・最大 4000 文字に切り詰めて、音声状態が `listening` または `executing` の場合のみ読み上げる。再生失敗時は警告を通知する。
+- 安全要件として、音声入力は操作の承認を行えない（承認制御が音声ソースを拒否し、Pi の確認ダイアログにはユーザー入力が必要）。また、スラッシュコマンドの拒否とプロンプト展開の無効化により、音声入力でフル操作モードへ切り替えることはできない（モード変更は `/skydive mode` のみ）。音声データはローカルに留まり、`/skydive stop`、`/reload`、セッション終了時にマイク・再生・ネイティブヘルパーのリソースを解放する。
 
 ## 承認制御と送信許可
 
@@ -156,3 +167,4 @@ Cua Driver は環境変数 `SKYDIVE_CUA_DRIVER` または `CUA_DRIVER_PATH`、�
 - `bun run verify:desktop-hud`: `scripts/verify-desktop-hud.ts` を実行し、ウィンドウ列挙・観察・HUD 表示・クリック透過スタイル・観察から HUD 更新の中央値が 300 ms 以下であることを確認する。
 - `bun run verify:browser`: `scripts/verify-browser.ts` を実行し、専用ブラウザ操作を確認する。
 - `bun run verify:operation`: `scripts/verify-operation.ts` を実行し、操作ゲート、承認、停止、ブラウザの待機中停止、セッション変更、モデル変更を確認する。
+- `bun run verify:voice`: `scripts/verify-voice.ts` を実行し、モックのネイティブトランスポートを用いて音声割り込み停止遅延の中央値が 150 ms 未満であることを計測する。あわせて指示送信、訂正時の再観察、停止依頼時の一時停止、音声エラー時の安全停止、スラッシュコマンド拒否、アシスタントテキスト抽出を確認する。実機ハードウェアおよびダウンロード済み音声資産はこのスクリプトでは検証しない。

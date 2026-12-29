@@ -8,6 +8,7 @@ import {
   reportObserve,
   reportSettings,
   reportShow,
+  reportVoice,
   reportWindows,
 } from "./report";
 
@@ -53,6 +54,9 @@ export async function handleSkydiveCommand(args: string, runtime: SkydiveRuntime
       return;
     case "settings":
       reportSettings(runtime);
+      return;
+    case "voice":
+      await reportVoice(runtime, rest);
       return;
     default:
       reportSettings(runtime);
