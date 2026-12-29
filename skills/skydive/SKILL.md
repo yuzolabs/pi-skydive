@@ -12,7 +12,7 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 - `/skydive start`: ネイティブヘルパー（Rust の `pi-skydive-native`）を起動し、stdio NDJSON で接続する。すでに起動している場合も一度停止して起動し直す。
 - `/skydive stop`: ヘルパーを停止し、子プロセスを終了する。あわせて最終承認モードへ戻し、許可を破棄する。
 - `/skydive ping`: 接続中のヘルパーへ ping コマンドを送る。
-- `/skydive doctor`: 状態、セッション ID、ネイティブ版、バイナリパス、割り込み世代、最後の停止理由、プロトコルエラー数を表示する。
+- `/skydive doctor`: 状態、セッション ID、ネイティブ版、バイナリパス、割り込み世代、最後の停止理由、プロトコルエラー数、`voice_state`、`voice_generation` を表示する。
 - `/skydive settings`: 現在の設定を表示する（承認モードは `/skydive mode` で切り替え可能、音声は `off` の表示のみ）。
 - `/skydive mode [final|full]`: 引数なしでは Pi の選択ダイアログで承認モードを選ぶ。`full` は確認ダイアログの後にフル操作モードへ切り替え、`final` は最終承認モードへ戻す。
 - `/skydive send`: 現在の観察対象について、現在の送信先（プロバイダー/モデル）への送信許可を確認ダイアログで求める。
@@ -25,7 +25,7 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 ## 現在の機能範囲
 
 - ネイティブヘルパーは Windows のウィンドウ列挙、ディスプレイと DPI 情報、Cua Driver 経由の UI Automation 観察、クリック透過 HUD（枠・矢印・ラベル）を実装済み。HUD はウィンドウ移動に追従し、最小化・非表示・Cloaked・リサイズ・対象消失時は破棄する。
-- デスクトップと専用ブラウザの実操作は統合済み。音声統合はまだ未接続。
+- デスクトップと専用ブラウザの実操作は統合済み。音声統合（音声コマンド、マイク入力、ASR/TTS、Pi 音声会話）はまだ未接続だが、音声イベントで駆動できる割り込み・一時停止制御と状態機械（`src/voice/interruption.ts`）は実装済み。
 - 承認制御（`src/approval/`）と共通操作ゲート（`src/operation/`）を実装済み。承認モードやフル操作モードへの昇格はモデルが呼べるツールとして公開せず、`/skydive mode` のみで切り替える。
 
 ## ツール一覧
@@ -47,15 +47,17 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 - 実行直前にセッション・対象・観察 ID・許可世代・割り込み世代を再検証する。
 - 操作グラントは一度だけ消費する。
 - 重複 `operationId` を拒否する。
-- 停止時に未実行キューを破棄する。
+- 停止時および割り込み時に未実行キューを破棄する。
+- 割り込み中は新規操作を理由 `interrupted` で拒否し、実行中の操作を中断（送信後は結果不明扱い）し、`ApprovalController.invalidatePending()` を呼ぶ。割り込み後に確定された保留中の操作承認・送信許可プロンプトは `approval_invalidated` で拒否する。
 - 結果不明時は自動再試行しない。
-- デスクトップと専用ブラウザで共通の停止状態（`StopController`）を使う。
+- デスクトップと専用ブラウザで共通の停止状態（`StopController`）を使う。`StopController` は終端停止（`stop()`）と割り込み（`interrupt("speech_started")` / `resume()`）を分離する。`interrupt("speech_started")` は操作を一時停止して割り込み世代を進め、中断・割り込みリスナーに通知する一方、ネイティブプロセスとセッションは維持する。`resume()` は割り込み世代を戻さずに一時停止を解除する。`stop()` は物理介入・緊急停止・通信断・ユーザー停止で終端停止し、最終承認モードへ戻す。
 
 ## デスクトップ実入力（`native/src/input/`）
 
 - Win32 `SendInput` とウィンドウ API で実入力を実行する。
 - IPC の `desktop_act` は対象ウィンドウに限定（target-scoped）され、現在の観察が必要。ウィンドウが移動・リサイズされた場合は再観察を要求する（`stale_observation`）。
-- 押下中のキーとマウスボタンを追跡し、緊急停止時に解放する。
+- 押下中のキーとマウスボタンを追跡し、緊急停止時および割り込み時に解放する。
+- 割り込み中（一時停止中）はデスクトップ入力をブロックし、`desktop_act` はエラーコード `paused` を返す。`observe` または `resume` の成功で一時停止状態を解除する。
 - 物理介入検出は最後の入力 tick と合成入力後の baseline を比較し、実ユーザーの入力を検出すると `physical_takeover` の停止イベントを送る。
 - 停止後は新しい入力を拒否し、`/skydive start` で再開する。
 
@@ -65,7 +67,7 @@ description: pi-skydive 拡張の /skydive コマンド（start, stop, ping, doc
 - 外部オリジンへの遷移は承認者の許可が必要で、許可済みオリジンのみナビゲーションガードが通す。
 - 入力直前に停止状態と承認者を再確認する。
 - DOM 変更後の古い要素参照は `stale_element` で拒否する。
-- 停止時は待機中のドライバー呼び出しも中断する。
+- 停止時は待機中のドライバー呼び出しも中断する。割り込み中もブラウザ入力をブロックする。
 - ページ構造の取得は送信許可と接続する。
 
 ## 承認制御と送信許可
@@ -91,7 +93,7 @@ Cua Driver は環境変数 `SKYDIVE_CUA_DRIVER` または `CUA_DRIVER_PATH`、�
 
 ## IPC プロトコルと安全停止
 
-- 接続直後に `hello` と `hello_ack` でプロトコル版（現在 `1`）を照合する。
+- 接続直後に `hello` と `hello_ack` でプロトコル版（現在 `2`）を照合する。
 - 境界は TypeBox で検証する。
 - コマンドは以下のフィールドを持つ:
   - `command_id`
@@ -102,7 +104,9 @@ Cua Driver は環境変数 `SKYDIVE_CUA_DRIVER` または `CUA_DRIVER_PATH`、�
   - `permission_generation`
   - `interrupt_generation`
 - 重複 ID、セッション不一致、古い対象版、古い割り込み世代のコマンドは拒否される。
-- 停止イベント（`speech_started`、`physical_takeover`、`emergency_stop`、`transport_closed`）は応答を待たずに処理し、割り込み世代を更新して保留中のコマンドを無効化し、以後のコマンドを拒否する。
+- ネイティブヘルパーは `interrupt` コマンド（理由 `speech_started`）と `resume` コマンドに対応する。`interrupt` は押下中のキー・マウスボタンを解放し、HUD を消去し、`interrupt_generation` を進めて一時停止状態へ移る（監視は維持する）。応答データは `{ interrupt_generation }`。`resume` または `observe` の成功で一時停止状態を解除する。`emergency_stop` と `shutdown` は従来どおりセッションを終了してリソースを解放する。
+- 停止イベント（`speech_started`、`physical_takeover`、`emergency_stop`、`transport_closed`）は応答を待たずに処理し、割り込み世代を更新して保留中のコマンドを無効化する。終端停止イベントでは以後のコマンドを拒否する。
+- 音声割り込み状態機械（`src/voice/interruption.ts`）は `Idle`、`Listening`、`Executing`、`Speaking`、`Interrupted`、`Recognizing`、`Reobserving`、`Paused`、`Stopped` を持つ。`Executing` / `Speaking` 中の音声開始は割り込みを起こし、`Listening` 中の音声開始は認識のみ開始する。音声確定時は発話を分類し、訂正（`違う`、`じゃなくて`、`の方`、英語の wrong/instead/no など）は `Reobserving` へ移して新規入力を実行せずに再観察を起動し、停止依頼（`止めて`、`Stop`、`待って` など）と不明な発話は `Paused` にとどめてユーザーの再開操作を待つ。古い割り込み世代の認識結果は無視する。
 - `session_shutdown`、`/reload`、親プロセスの異常終了、通信断で子プロセスを安全に終了する。ネイティブ側は標準入力の EOF で終了する。
 
 ## 検証コマンド

@@ -27,6 +27,12 @@ import { OperationGate } from "../operation/gate";
 import { StopController, type StopReason } from "../operation/stop";
 import type { ExecutionContext, OperationCommand } from "../operation/types";
 import {
+  type SpeechFinalOutcome,
+  type SpeechStartedOutcome,
+  VoiceInterruptionController,
+  type VoiceSessionState,
+} from "../voice/interruption";
+import {
   type BrowserActInput,
   type BrowserObserveInput,
   type BrowserObserveResult,
@@ -49,6 +55,8 @@ export interface SkydiveStatus {
   lastStop: string | null;
   protocolErrors: readonly string[];
   approvalMode: ApprovalMode;
+  voiceState: VoiceSessionState;
+  voiceGeneration: number;
 }
 
 export interface SkydiveNotification {
@@ -82,6 +90,7 @@ export interface SkydiveRuntimeOptions {
   readonly browserFactory?: () => BrowserSession;
   readonly desktopTransport?: DesktopInputTransport;
   readonly browserProfileBaseDir?: string;
+  readonly reobserveWindow?: (hwnd: number) => Promise<void>;
 }
 
 export interface DesktopToolRuntime {
@@ -132,16 +141,23 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
   private approvalPrompt: ApprovalPromptUi | null = null;
   private piSessionId: string | null = null;
   private readonly stopController = new StopController();
+  private readonly voiceController = new VoiceInterruptionController();
   private readonly gate: OperationGate;
   private readonly browserOperations: BrowserOperations;
   private readonly desktopTransport: DesktopInputTransport;
   private readonly desktopBackend: DesktopInputBackend;
+  private readonly reobserveWindow: (hwnd: number) => Promise<void>;
+  private interruptedTargetHwnd: number | null = null;
+  private lastBrowserTabId: string | null = null;
+  private interruptedBrowserTabId: string | null = null;
   readonly approvals = new ApprovalController();
 
   constructor(
     private notify: Notify = () => {},
     runtimeOptions: SkydiveRuntimeOptions = {},
   ) {
+    this.reobserveWindow =
+      runtimeOptions.reobserveWindow ?? ((hwnd) => this.observeWindow(hwnd).then(() => undefined));
     this.gate = new OperationGate({
       approvals: this.approvals,
       stop: this.stopController,
@@ -164,8 +180,9 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
         () => this.session,
         () => this.ensureSession(),
       );
-    this.desktopBackend = new DesktopInputBackend(this.desktopTransport, () => this.gate.isStopped);
+    this.desktopBackend = new DesktopInputBackend(this.desktopTransport, () => this.gate.isAborted);
     this.stopController.onStop((reason) => {
+      this.voiceController.stop();
       void this.desktopTransport.emergencyStop(reason);
       void this.browserOperations.stop();
     });
@@ -208,7 +225,108 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
       lastStop: this.session?.lastStop?.reason ?? null,
       protocolErrors: this.session?.collectedProtocolErrors ?? [],
       approvalMode: this.approvals.currentMode,
+      voiceState: this.voiceController.state,
+      voiceGeneration: this.voiceController.generation,
     };
+  }
+
+  get voiceState(): VoiceSessionState {
+    return this.voiceController.state;
+  }
+
+  get voiceGeneration(): number {
+    return this.voiceController.generation;
+  }
+
+  startVoiceSession(): void {
+    if (this.stopController.isStopped) {
+      throw new IpcError("stopped", "operations are stopped; run /skydive start to resume");
+    }
+    this.voiceController.start();
+  }
+
+  stopVoiceSession(): void {
+    this.voiceController.stop();
+  }
+
+  notifyVoiceExecuting(): void {
+    this.voiceController.instructionConfirmed();
+  }
+
+  notifyVoiceSpeaking(): void {
+    this.voiceController.responseStarted();
+  }
+
+  notifyVoiceResponseFinished(): void {
+    this.voiceController.responseFinished();
+  }
+
+  async handleVoiceSpeechStarted(): Promise<SpeechStartedOutcome> {
+    const outcome = this.voiceController.speechStarted();
+    if (!outcome.interrupted) {
+      return outcome;
+    }
+    this.interruptedTargetHwnd = this.lastObservation?.window.hwnd ?? null;
+    this.interruptedBrowserTabId = this.lastBrowserTabId;
+    this.lastObservation = null;
+    this.stopController.interrupt("speech_started");
+    const generation = await this.desktopTransport.interrupt("speech_started");
+    if (generation !== undefined) {
+      this.session?.adoptInterruptGeneration(generation);
+    }
+    return outcome;
+  }
+
+  async handleVoiceSpeechFinal(input: {
+    readonly text: string;
+    readonly generation: number;
+  }): Promise<SpeechFinalOutcome & { readonly reobserved?: boolean }> {
+    const outcome = this.voiceController.speechFinal(input);
+    if (outcome.kind !== "correction") {
+      return outcome;
+    }
+    const generation = outcome.generation;
+    const hwnd = this.interruptedTargetHwnd;
+    const browserTabId = this.interruptedBrowserTabId;
+    const hasTarget = hwnd !== null || browserTabId !== null;
+    let reobserved = false;
+    if (hwnd !== null) {
+      try {
+        await this.reobserveWindow(hwnd);
+        reobserved = true;
+      } catch {
+        reobserved = false;
+      }
+    } else if (browserTabId !== null) {
+      reobserved = await this.browserOperations.reobserveTab(browserTabId);
+    }
+    if (generation !== this.voiceGeneration || this.stopController.isStopped) {
+      return { ...outcome, reobserved: false };
+    }
+    if (hasTarget && !reobserved) {
+      if (!this.stopController.isInterrupted) {
+        this.stopController.interrupt("speech_started");
+      }
+      this.voiceController.correctionFailed();
+      return { ...outcome, reobserved: false };
+    }
+    this.stopController.resume();
+    await this.desktopTransport.resume();
+    if (generation !== this.voiceGeneration || this.stopController.isStopped) {
+      return { ...outcome, reobserved: false };
+    }
+    return { ...outcome, reobserved };
+  }
+
+  async resumeVoiceInterruption(): Promise<{ readonly state: VoiceSessionState }> {
+    if (this.voiceController.state === "reobserving") {
+      this.voiceController.instructionValidated();
+    } else {
+      this.voiceController.resume();
+    }
+    this.stopController.resume();
+    await this.desktopTransport.resume();
+    return { state: this.voiceController.state };
   }
 
   async start(): Promise<SkydiveStatus> {
@@ -361,6 +479,9 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
   private beginApprovalSession(): void {
     const sessionId = this.piSessionId ?? this.sessionId ?? randomUUID();
     this.stopController.reset();
+    this.voiceController.reset();
+    this.interruptedTargetHwnd = null;
+    this.interruptedBrowserTabId = null;
     this.approvals.beginSession({ sessionId });
   }
 
@@ -421,6 +542,12 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
   }
 
   async act(action: DesktopAction, options: DesktopOperationOptions = {}): Promise<void> {
+    if (this.stopController.isInterrupted) {
+      throw new IpcError("interrupted", "operations are interrupted; wait for the user to resume");
+    }
+    if (this.voiceController.active) {
+      this.voiceController.instructionConfirmed();
+    }
     const observation = this.lastObservation;
     if (observation === null) {
       throw new IpcError("stale_observation", "no current observation; observe a window first");
@@ -487,18 +614,36 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
   }
 
   async browserTabs(input: BrowserTabsInput): Promise<BrowserTabsResult> {
-    return this.browserOperations.browserTabs(input);
+    const result = await this.browserOperations.browserTabs(input);
+    if (result.tab !== undefined) {
+      this.lastBrowserTabId = result.tab.tabId;
+    }
+    return result;
   }
 
   async browserObserve(input: BrowserObserveInput): Promise<BrowserObserveResult> {
-    return this.browserOperations.browserObserve(input);
+    const result = await this.browserOperations.browserObserve(input);
+    if (result.kind !== "list_downloads") {
+      this.lastBrowserTabId = result.tab.tabId;
+    }
+    return result;
   }
 
   async browserAct(input: BrowserActInput): Promise<void> {
+    if (this.stopController.isInterrupted) {
+      throw new IpcError("interrupted", "operations are interrupted; wait for the user to resume");
+    }
+    if (this.voiceController.active) {
+      this.voiceController.instructionConfirmed();
+    }
+    if ("tabId" in input) {
+      this.lastBrowserTabId = input.tabId;
+    }
     return this.browserOperations.browserAct(input);
   }
 
   async stopOperations(): Promise<void> {
+    this.voiceController.stop();
     this.stopController.stop("emergency_stop");
     this.approvals.stop();
     await this.desktopTransport.emergencyStop("emergency_stop");
@@ -563,7 +708,11 @@ export class SkydiveRuntime implements SkydiveToolRuntime {
     session?.stop("extension_stop");
     this.session = null;
     this.lastObservation = null;
+    this.interruptedTargetHwnd = null;
+    this.interruptedBrowserTabId = null;
+    this.lastBrowserTabId = null;
     this.targetVersions.clear();
+    this.voiceController.stop();
     this.stopController.stop("user_stop");
     this.approvals.stop();
     await this.browserOperations.stop();

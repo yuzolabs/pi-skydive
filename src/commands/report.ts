@@ -19,6 +19,8 @@ export async function reportDoctor(runtime: SkydiveRuntime): Promise<SkydiveStat
       `interrupt_generation=${status.interruptGeneration}`,
       `last_stop=${status.lastStop ?? "none"}`,
       `approval_mode=${status.approvalMode}`,
+      `voice_state=${status.voiceState}`,
+      `voice_generation=${status.voiceGeneration}`,
       `protocol_errors=${status.protocolErrors.length}`,
     ].join(" "),
     level: "info",

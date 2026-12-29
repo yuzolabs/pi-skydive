@@ -499,3 +499,92 @@ describe("OperationGate unknown results", () => {
     expect(backend.calls).toHaveLength(1);
   });
 });
+
+describe("OperationGate interruption", () => {
+  test("discards queued operations and blocks new input while interrupted", async () => {
+    const { gate, stop } = setup();
+    const backend = new MockBackend();
+    const release: { fn: (() => void) | null } = { fn: null };
+    backend.handler = async (executed) => {
+      if (executed.operationId === "op-1") {
+        await new Promise<void>((resolve) => {
+          release.fn = resolve;
+        });
+      }
+      return { kind: "completed", value: executed.action };
+    };
+    const first = gate.submit(command("op-1"), backend);
+    const queued = gate.submit(command("op-2"), backend);
+    await Promise.resolve();
+    stop.interrupt("speech_started");
+    await expect(queued).resolves.toEqual({ kind: "blocked", reason: "interrupted" });
+    await expect(first).resolves.toEqual({
+      kind: "unknown",
+      reason: "result_unknown",
+      message: "stop requested after dispatch",
+    });
+    const blocked = await gate.submit(command("op-3"), backend);
+    expect(blocked).toEqual({ kind: "blocked", reason: "interrupted" });
+    release.fn?.();
+    stop.resume();
+    expect(gate.isInterrupted).toBe(false);
+  });
+
+  test("invalidates pending approvals and grants on interruption", async () => {
+    const { gate, stop, approvals, setContext } = setup();
+    const request = operationRequest({ kind: "send", observationId: "obs-1", elementId: "el-1" });
+    const grant = approvals.approveOperation(request, "user_key");
+    expect(grant.kind).toBe("granted");
+    if (grant.kind !== "granted") {
+      return;
+    }
+    const generationBefore = approvals.currentGeneration;
+    stop.interrupt("speech_started");
+    expect(approvalsGeneration(approvals)).toBeGreaterThan(generationBefore);
+    stop.resume();
+    setContext({ permissionGeneration: approvals.currentGeneration });
+    const backend = new MockBackend();
+    const result = await gate.submit(
+      {
+        ...command("op-1", {
+          request,
+          expectation: expectation({ permissionGeneration: approvals.currentGeneration }),
+        }),
+        grant: grant.grant,
+      },
+      backend,
+    );
+    expect(result).toEqual({
+      kind: "blocked",
+      reason: "approval_invalid",
+      detail: "important_operation",
+    });
+    expect(backend.calls).toHaveLength(0);
+  });
+
+  test("rejects operations whose expectation predates the interruption", async () => {
+    const { gate, stop, approvals, setContext } = setup();
+    stop.interrupt("speech_started");
+    stop.resume();
+    setContext({
+      interruptGeneration: stop.interruptGeneration,
+      permissionGeneration: approvals.currentGeneration,
+    });
+    const backend = new MockBackend();
+    const result = await gate.submit(
+      command("op-1", {
+        expectation: expectation({
+          interruptGeneration: 0,
+          permissionGeneration: approvals.currentGeneration,
+        }),
+      }),
+      backend,
+    );
+    expect(result).toEqual({ kind: "blocked", reason: "stale_interrupt_generation" });
+    expect(backend.calls).toHaveLength(0);
+  });
+});
+
+function approvalsGeneration(approvals: ApprovalController): number {
+  return approvals.currentGeneration;
+}

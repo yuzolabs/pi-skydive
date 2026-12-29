@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { encodeLine } from "./ndjson";
+import { PROTOCOL_VERSION } from "./protocol";
 import { IpcError, IpcSession } from "./session";
 import { InMemoryTransport } from "./transport";
 
@@ -31,8 +32,8 @@ function createPeer(
       reply(
         encodeLine({
           type: "hello_ack",
-          protocol_version: options.protocolVersion ?? 1,
-          extension_protocol_version: options.extensionProtocolVersion ?? 1,
+          protocol_version: options.protocolVersion ?? PROTOCOL_VERSION,
+          extension_protocol_version: options.extensionProtocolVersion ?? PROTOCOL_VERSION,
           native_version: "0.1.0",
         }),
       );
@@ -65,20 +66,20 @@ describe("IpcSession handshake", () => {
     expect(session.state).toBe("ready");
     expect(peer.received[0]).toMatchObject({
       type: "hello",
-      protocol_version: 1,
+      protocol_version: PROTOCOL_VERSION,
       session_id: "session-1",
     });
   });
 
   test("rejects an incompatible native protocol version", async () => {
-    const peer = createPeer({ protocolVersion: 2 });
+    const peer = createPeer({ protocolVersion: PROTOCOL_VERSION + 1 });
     const session = createSession(peer);
     await expect(session.connect()).rejects.toMatchObject({ code: "protocol_version_mismatch" });
     expect(session.state).toBe("stopped");
   });
 
   test("rejects when the native side saw a different extension protocol", async () => {
-    const peer = createPeer({ extensionProtocolVersion: 2 });
+    const peer = createPeer({ extensionProtocolVersion: PROTOCOL_VERSION + 1 });
     const session = createSession(peer);
     await expect(session.connect()).rejects.toMatchObject({ code: "protocol_version_mismatch" });
   });

@@ -14,6 +14,8 @@ import type { DesktopAction } from "./types";
 export interface DesktopInputTransport {
   execute(action: DesktopAction): Promise<void>;
   emergencyStop(reason: string): Promise<void>;
+  interrupt(reason: string): Promise<number | undefined>;
+  resume(): Promise<void>;
 }
 
 function compactParams(entries: Record<string, unknown>): Record<string, unknown> {
@@ -105,6 +107,39 @@ export class IpcDesktopInputTransport implements DesktopInputTransport {
         kind: "emergency_stop",
         params: { reason },
       });
+    } catch {
+      // The helper may already be stopped or gone.
+    }
+  }
+
+  async interrupt(reason: string): Promise<number | undefined> {
+    const session = this.currentSession();
+    if (session === null || session.state !== "ready") {
+      return undefined;
+    }
+    try {
+      const result = await session.sendCommand({
+        commandId: randomUUID(),
+        kind: "interrupt",
+        params: { reason },
+      });
+      if (result.kind === "interrupt") {
+        session.adoptInterruptGeneration(result.data.interrupt_generation);
+        return result.data.interrupt_generation;
+      }
+    } catch {
+      // The helper may already be stopped or gone.
+    }
+    return undefined;
+  }
+
+  async resume(): Promise<void> {
+    const session = this.currentSession();
+    if (session === null || session.state !== "ready") {
+      return;
+    }
+    try {
+      await session.sendCommand({ commandId: randomUUID(), kind: "resume" });
     } catch {
       // The helper may already be stopped or gone.
     }

@@ -49,11 +49,12 @@ export async function promptOperationApproval(
   }
   lines.push("この操作を実行してよいか確認してください。");
   const message = lines.join("\n");
+  const generation = controller.currentGeneration;
   const approved = await ui.confirm("操作の承認", message);
   if (!approved) {
     return { kind: "rejected", reason: "user_declined" };
   }
-  return controller.approveOperation(request, "user_key");
+  return controller.approveOperation(request, "user_key", generation);
 }
 
 export async function promptSendPermission(
@@ -66,6 +67,7 @@ export async function promptSendPermission(
     `対象: ${describeTarget(input.target)}`,
     "この対象の画面画像・抽出した文字・ページ構造を送信してよいか確認してください。",
   ].join("\n");
+  const generation = controller.currentGeneration;
   const approved = await ui.confirm("送信許可", message);
   if (!approved) {
     return { kind: "rejected", reason: "user_declined" };
@@ -74,6 +76,7 @@ export async function promptSendPermission(
     source: "user_key",
     destination: input.destination,
     target: input.target,
+    expectedGeneration: generation,
   });
 }
 

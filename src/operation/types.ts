@@ -11,6 +11,7 @@ export interface ExecutionContext {
   readonly permissionGeneration: number;
   readonly interruptGeneration: number;
   readonly stopped: boolean;
+  readonly interrupted?: boolean;
 }
 
 export interface OperationExpectation {
@@ -40,6 +41,7 @@ export type OperationBlockReason =
   | "stale_permission_generation"
   | "stale_interrupt_generation"
   | "stopped"
+  | "interrupted"
   | "operation_denied"
   | "approval_required"
   | "approval_invalid"

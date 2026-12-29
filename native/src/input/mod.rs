@@ -670,12 +670,14 @@ pub fn execute_action(
     observation: Option<&Observation>,
     target_hwnd: i64,
     target_bounds: desktop::Rect,
+    extra_stop: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let _monitor = MonitorGuard::start();
     let Ok(mut state) = input_state().lock() else {
         return Err("input state lock is poisoned".to_string());
     };
     let mut sink = windows::WindowsInputSink;
+    let combined_stop = || windows::stop_requested() || extra_stop();
     execute_action_with(
         action,
         observation,
@@ -683,7 +685,7 @@ pub fn execute_action(
         target_bounds,
         &mut state,
         &mut sink,
-        &windows::stop_requested,
+        &combined_stop,
     )
 }
 
@@ -739,6 +741,7 @@ pub fn execute_action(
     observation: Option<&Observation>,
     target_hwnd: i64,
     target_bounds: desktop::Rect,
+    _extra_stop: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let mut state = InputState::new();
     let mut sink = UnsupportedInputSink;

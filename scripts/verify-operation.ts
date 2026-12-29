@@ -238,6 +238,10 @@ async function verifyDesktopStopTransport(): Promise<void> {
     async emergencyStop(reason) {
       stops.push(reason);
     },
+    async interrupt() {
+      return undefined;
+    },
+    async resume() {},
   };
   const backend = new DesktopInputBackend(transport);
   const result = await backend.execute({
@@ -485,6 +489,10 @@ function createRuntimeHarness() {
     async emergencyStop(reason) {
       stops.push(reason);
     },
+    async interrupt() {
+      return undefined;
+    },
+    async resume() {},
   };
   let runtimeRef: SkydiveRuntime | null = null;
   let factoryCalls = 0;

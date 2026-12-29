@@ -70,6 +70,7 @@ export type ApprovalRejectionReason =
   | "session_stopped"
   | "guidance_only_no_input"
   | "draft_send_not_allowed"
+  | "approval_invalidated"
   | "user_declined";
 
 export type ApprovalOutcome =
@@ -109,6 +110,7 @@ export interface SendPermissionRequest {
   readonly source: ApprovalSource;
   readonly destination: SendDestination;
   readonly target: TargetDescriptor;
+  readonly expectedGeneration?: number;
 }
 
 export type ImageResendDenyReason =

@@ -108,6 +108,14 @@ export class ApprovalController {
     this.clearGrants();
   }
 
+  invalidatePending(): void {
+    if (this.stopped) {
+      return;
+    }
+    this.generation += 1;
+    this.operationGrants.clear();
+  }
+
   snapshot(): ApprovalSnapshot {
     const permission = this.sendPermission;
     return {
@@ -186,10 +194,17 @@ export class ApprovalController {
     return { kind: "require_operation_approval", reason: "outside_request_scope" };
   }
 
-  approveOperation(request: OperationRequest, source: ApprovalSource): OperationApprovalOutcome {
+  approveOperation(
+    request: OperationRequest,
+    source: ApprovalSource,
+    expectedGeneration?: number,
+  ): OperationApprovalOutcome {
     const rejection = this.rejectionFor(source);
     if (rejection !== null) {
       return { kind: "rejected", reason: rejection };
+    }
+    if (expectedGeneration !== undefined && expectedGeneration !== this.generation) {
+      return { kind: "rejected", reason: "approval_invalidated" };
     }
     if (request.guidanceOnly) {
       return { kind: "rejected", reason: "guidance_only_no_input" };
@@ -270,6 +285,9 @@ export class ApprovalController {
     const rejection = this.rejectionFor(input.source);
     if (rejection !== null) {
       return { kind: "rejected", reason: rejection };
+    }
+    if (input.expectedGeneration !== undefined && input.expectedGeneration !== this.generation) {
+      return { kind: "rejected", reason: "approval_invalidated" };
     }
     const sessionId = this.sessionId;
     if (sessionId === null) {

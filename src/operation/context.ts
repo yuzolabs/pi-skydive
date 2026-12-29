@@ -16,6 +16,7 @@ export function executionContextFromSession(
       permissionGeneration: 0,
       interruptGeneration: stopGeneration,
       stopped: stop.isStopped,
+      interrupted: stop.isInterrupted,
     };
   }
   const target = session.currentTarget;
@@ -27,6 +28,7 @@ export function executionContextFromSession(
     permissionGeneration: session.currentPermissionGeneration,
     interruptGeneration: Math.max(session.currentInterruptGeneration, stopGeneration),
     stopped: stop.isStopped || session.state === "stopped",
+    interrupted: stop.isInterrupted,
   };
 }
 

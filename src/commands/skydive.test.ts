@@ -183,6 +183,10 @@ function createRuntimeWithBrowser() {
     async emergencyStop(reason) {
       stops.push(reason);
     },
+    async interrupt() {
+      return undefined;
+    },
+    async resume() {},
   };
   let runtimeRef: SkydiveRuntime | null = null;
   let factoryCalls = 0;
@@ -666,6 +670,10 @@ describe("SkydiveRuntime operation wiring", () => {
       async emergencyStop(reason) {
         stops.push(reason);
       },
+      async interrupt() {
+        return undefined;
+      },
+      async resume() {},
     };
     const runtime = new SkydiveRuntime(() => {}, { desktopTransport: transport });
     await runtime.resetApprovalForSessionChange("pi-session-1");
