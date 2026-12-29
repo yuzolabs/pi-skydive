@@ -3,6 +3,7 @@ import {
   classifyUtterance,
   isStandaloneStopCommand,
   VoiceInterruptionController,
+  VoiceUtteranceGenerations,
 } from "./interruption";
 
 describe("utterance classification", () => {
@@ -174,5 +175,19 @@ describe("VoiceInterruptionController", () => {
       kind: "ignored_inactive",
       generation: 1,
     });
+  });
+});
+
+describe("VoiceUtteranceGenerations", () => {
+  test("maps utterance ids to their speech-start generation once", () => {
+    const generations = new VoiceUtteranceGenerations();
+    generations.record(1, 4);
+    generations.record(2, 7);
+    expect(generations.take(1)).toBe(4);
+    expect(generations.take(1)).toBeUndefined();
+    expect(generations.take(2)).toBe(7);
+    generations.record(3, 9);
+    generations.clear();
+    expect(generations.take(3)).toBeUndefined();
   });
 });

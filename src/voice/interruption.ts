@@ -247,3 +247,21 @@ export class VoiceInterruptionController {
     }
   }
 }
+
+export class VoiceUtteranceGenerations {
+  private readonly generations = new Map<number, number>();
+
+  record(utteranceId: number, generation: number): void {
+    this.generations.set(utteranceId, generation);
+  }
+
+  take(utteranceId: number): number | undefined {
+    const generation = this.generations.get(utteranceId);
+    this.generations.delete(utteranceId);
+    return generation;
+  }
+
+  clear(): void {
+    this.generations.clear();
+  }
+}

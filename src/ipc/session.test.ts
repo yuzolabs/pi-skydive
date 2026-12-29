@@ -386,3 +386,95 @@ describe("IpcSession observation responses", () => {
     });
   });
 });
+
+describe("IpcSession voice events and commands", () => {
+  test("parses audio device and voice status responses", async () => {
+    const peer = createPeer();
+    const session = createSession(peer);
+    await session.connect();
+    peer.onCommand = (message) => {
+      if (message.kind === "audio_devices") {
+        peer.respond({
+          type: "response",
+          command_id: message.command_id,
+          status: "ok",
+          data: { inputs: [{ id: "input:0", name: "Mic", is_default: true }] },
+        });
+        return true;
+      }
+      if (
+        message.kind === "voice_start" ||
+        message.kind === "voice_status" ||
+        message.kind === "voice_stop"
+      ) {
+        peer.respond({
+          type: "response",
+          command_id: message.command_id,
+          status: "ok",
+          data: {
+            active: message.kind === "voice_start",
+            speaking: false,
+            device_id: "input:0",
+            device_name: "Mic",
+          },
+        });
+        return true;
+      }
+      return false;
+    };
+    const devices = await session.sendCommand({ commandId: "cmd-1", kind: "audio_devices" });
+    expect(devices).toEqual({
+      commandId: "cmd-1",
+      status: "ok",
+      kind: "audio_devices",
+      data: { inputs: [{ id: "input:0", name: "Mic", is_default: true }] },
+    });
+    const started = await session.sendCommand({
+      commandId: "cmd-2",
+      kind: "voice_start",
+      params: { device_id: "input:0" },
+    });
+    expect(started.kind).toBe("voice_start");
+    if (started.kind === "voice_start") {
+      expect(started.data.active).toBe(true);
+      expect(started.data.device_id).toBe("input:0");
+    }
+  });
+
+  test("dispatches voice events and rejects events for another session", async () => {
+    const peer = createPeer();
+    const started: number[] = [];
+    const finals: Array<{ utteranceId: number; text?: string }> = [];
+    const errors: string[] = [];
+    const session = new IpcSession(peer.transport, {
+      sessionId: "session-1",
+      extensionVersion: "0.1.0",
+      onSpeechStarted: (event) => started.push(event.utterance_id),
+      onSpeechFinal: (event) =>
+        finals.push({
+          utteranceId: event.utterance_id,
+          ...(event.text === undefined ? {} : { text: event.text }),
+        }),
+      onAudioError: (event) => errors.push(event.code),
+    });
+    await session.connect();
+    peer.respond({ type: "speech_started", session_id: "session-1", utterance_id: 1 });
+    peer.respond({
+      type: "speech_final",
+      session_id: "session-1",
+      utterance_id: 1,
+      text: "止めて",
+    });
+    peer.respond({
+      type: "audio_error",
+      session_id: "session-1",
+      code: "capture_error",
+      message: "unplugged",
+    });
+    peer.respond({ type: "speech_started", session_id: "other", utterance_id: 2 });
+    expect(started).toEqual([1]);
+    expect(finals).toEqual([{ utteranceId: 1, text: "止めて" }]);
+    expect(errors).toEqual(["capture_error"]);
+    expect(session.collectedProtocolErrors).toHaveLength(1);
+  });
+});

@@ -149,6 +149,10 @@ impl VoiceActivityGate {
         self.vad.process_frame(frame)
     }
 
+    pub fn reset_vad(&mut self) {
+        self.vad.reset();
+    }
+
     pub fn is_speaking(&self) -> bool {
         self.vad.is_speaking()
     }

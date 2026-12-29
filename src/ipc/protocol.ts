@@ -2,7 +2,7 @@ import type { Static } from "typebox";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 const Id = Type.String({ minLength: 1 });
 const Generation = Type.Integer({ minimum: 0 });
@@ -41,6 +41,10 @@ export const CommandKindSchema = Type.Union([
   Type.Literal("emergency_stop"),
   Type.Literal("interrupt"),
   Type.Literal("resume"),
+  Type.Literal("audio_devices"),
+  Type.Literal("voice_start"),
+  Type.Literal("voice_stop"),
+  Type.Literal("voice_status"),
   Type.Literal("shutdown"),
 ]);
 export type CommandKind = Static<typeof CommandKindSchema>;
@@ -162,6 +166,50 @@ export const ProtocolErrorSchema = Type.Object({
 });
 export type ProtocolError = Static<typeof ProtocolErrorSchema>;
 
+export const AudioDeviceSchema = Type.Object({
+  id: Id,
+  name: Type.String(),
+  is_default: Type.Boolean(),
+});
+export type AudioDevice = Static<typeof AudioDeviceSchema>;
+
+export const AudioDevicesDataSchema = Type.Object({
+  inputs: Type.Array(AudioDeviceSchema),
+});
+export type AudioDevicesData = Static<typeof AudioDevicesDataSchema>;
+
+export const VoiceStatusDataSchema = Type.Object({
+  active: Type.Boolean(),
+  device_id: Type.Optional(Id),
+  device_name: Type.Optional(Type.String()),
+  speaking: Type.Boolean(),
+});
+export type VoiceStatusData = Static<typeof VoiceStatusDataSchema>;
+
+export const SpeechStartedEventSchema = Type.Object({
+  type: Type.Literal("speech_started"),
+  session_id: Id,
+  utterance_id: Type.Integer({ minimum: 0 }),
+});
+export type SpeechStartedEvent = Static<typeof SpeechStartedEventSchema>;
+
+export const SpeechFinalEventSchema = Type.Object({
+  type: Type.Literal("speech_final"),
+  session_id: Id,
+  utterance_id: Type.Integer({ minimum: 0 }),
+  text: Type.Optional(Type.String()),
+  language: Type.Optional(Type.String()),
+});
+export type SpeechFinalEvent = Static<typeof SpeechFinalEventSchema>;
+
+export const AudioErrorEventSchema = Type.Object({
+  type: Type.Literal("audio_error"),
+  session_id: Id,
+  code: Type.String({ minLength: 1 }),
+  message: Type.String(),
+});
+export type AudioErrorEvent = Static<typeof AudioErrorEventSchema>;
+
 export const ClientMessageSchema = Type.Union([HelloSchema, CommandRequestSchema]);
 export type ClientMessage = Static<typeof ClientMessageSchema>;
 
@@ -170,6 +218,9 @@ export const NativeMessageSchema = Type.Union([
   CommandResponseSchema,
   StopEventSchema,
   ProtocolErrorSchema,
+  SpeechStartedEventSchema,
+  SpeechFinalEventSchema,
+  AudioErrorEventSchema,
 ]);
 export type NativeMessage = Static<typeof NativeMessageSchema>;
 
@@ -221,6 +272,10 @@ export type CommandDataResult =
   | { kind: "list_windows"; data: ListWindowsData }
   | { kind: "observe"; data: ObservationData }
   | { kind: "interrupt"; data: InterruptData }
+  | { kind: "audio_devices"; data: AudioDevicesData }
+  | { kind: "voice_start"; data: VoiceStatusData }
+  | { kind: "voice_stop"; data: VoiceStatusData }
+  | { kind: "voice_status"; data: VoiceStatusData }
   | {
       kind:
         | "ping"
@@ -248,6 +303,20 @@ export function parseCommandData(
     case "interrupt": {
       if (!Value.Check(InterruptDataSchema, value)) {
         return { ok: false, error: "response data does not match the interrupt schema" };
+      }
+      return { ok: true, value: { kind, data: value } };
+    }
+    case "audio_devices": {
+      if (!Value.Check(AudioDevicesDataSchema, value)) {
+        return { ok: false, error: "response data does not match the audio_devices schema" };
+      }
+      return { ok: true, value: { kind, data: value } };
+    }
+    case "voice_start":
+    case "voice_stop":
+    case "voice_status": {
+      if (!Value.Check(VoiceStatusDataSchema, value)) {
+        return { ok: false, error: "response data does not match the voice status schema" };
       }
       return { ok: true, value: { kind, data: value } };
     }

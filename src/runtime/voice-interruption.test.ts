@@ -341,4 +341,32 @@ describe("SkydiveRuntime voice interruption", () => {
     expect(runtime.voiceState).toBe("interrupted");
     expect(stopController.isInterrupted).toBe(true);
   });
+
+  test("audio errors stop voice mode and notify the user", async () => {
+    const notifications: Array<{ message: string; level: string }> = [];
+    const transport: DesktopInputTransport = {
+      async execute() {},
+      async emergencyStop() {},
+      async interrupt() {
+        return undefined;
+      },
+      async resume() {},
+    };
+    const runtime = new SkydiveRuntime((notification) => notifications.push(notification), {
+      desktopTransport: transport,
+    });
+    await runtime.resetApprovalForSessionChange("pi-session-1");
+    runtime.startVoiceSession();
+    runtime.notifyVoiceExecuting();
+    await runtime.handleVoiceSpeechStarted();
+    runtime.handleVoiceAudioError("capture_error", "device unplugged");
+    expect(runtime.voiceState).toBe("stopped");
+    expect(runtime.approvals.snapshot().stopped).toBe(true);
+    expect(
+      notifications.some(
+        (notification) =>
+          notification.level === "warning" && notification.message.includes("capture_error"),
+      ),
+    ).toBe(true);
+  });
 });
